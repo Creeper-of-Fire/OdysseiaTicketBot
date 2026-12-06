@@ -1,8 +1,8 @@
 """边界测试：toml_merge.merge_into_doc 在 list 中间项修改/追加/删除三种情况下的行为。
 
-直接运行：
-    cd D:\\Dev\\Workspace\\discord-bots
-    python _shared/scripts/test_toml_merge.py
+直接运行（脚本自行解析同仓路径，无需 cd）：
+    python scripts/test_toml_merge.py          # 在共享仓库根
+    python shared/scripts/test_toml_merge.py   # 在 bot 仓库根
 """
 
 from __future__ import annotations
@@ -10,9 +10,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# 把 _shared/ 加到 sys.path，使 `from config.toml_merge` 能找到
-_SHARED_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_SHARED_DIR))
+# 把本文件所在仓库根加到 sys.path，使 `from config.toml_merge` 能找到
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT))
 
 import tomlkit  # noqa: E402
 

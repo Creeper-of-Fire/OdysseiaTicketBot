@@ -1,8 +1,8 @@
-# TOML 配置体系设计（discord-bots workspace）
+# TOML 配置体系设计
 
 > 状态：设计阶段（2026-07-23）
-> 适用范围：三个 bot 仓库（role_bot / odysseia_ticket_bot / news_bot）
-> 配套文档：subtree 工作流见 workspace 根目录的 `subtree-workflow.md`（不在本仓库）
+> 适用范围：接入本共享仓库的各 bot 仓库
+> 配套文档：subtree 工作流见维护者 workspace 的 `subtree-workflow.md`（不在本仓库）
 
 ---
 
@@ -18,19 +18,19 @@
 
 `odysseia_ticket_bot` 在 `complaint/` 子系统已经有一套相对成熟的 toml +
 pydantic 配置方案（见 `complaint/config/loader.py` + `models.py`）。考虑把
-其中的通用 IO 框架抽到 `_shared/`，给所有 bot 共用。
+其中的通用 IO 框架抽到本共享仓库，给所有 bot 共用。
 
-## 要抽到 `_shared/` 的清单
+## 要抽到共享仓库的清单
 
 | 模块 | 形态 | 给谁用 |
 |---|---|---|
-| `_shared/config/toml_manager.py` | `TomlConfigManager[T]` 泛型类（持 `doc_path`） | ticket_bot + role_bot |
-| `_shared/config/toml_merge.py` | `TomlMergeAsTableList()` pydantic 字段注解 + 通用合并算法 | 同上 |
-| `_shared/config/toml_command.py` | 三个赤裸 handler（`handle_toml_download` / `handle_toml_upload` / `handle_toml_view_hash`） | 业务 cog 自己挂装饰器 + 调 handler；不提供一键注册 |
+| `config/toml_manager.py` | `TomlConfigManager[T]` 泛型类（持 `doc_path`） | ticket_bot + role_bot |
+| `config/toml_merge.py` | `TomlMergeAsTableList()` pydantic 字段注解 + 通用合并算法 | 同上 |
+| `config/toml_command.py` | 三个赤裸 handler（`handle_toml_download` / `handle_toml_upload` / `handle_toml_view_hash`） | 业务 cog 自己挂装饰器 + 调 handler；不提供一键注册 |
 
 不抽的（避免 YAGNI）：
 
-- **hash 工具函数** —— `hashlib` 标准库够用，不在 `_shared/` 再包一层
+- **hash 工具函数** —— `hashlib` 标准库够用，不在共享仓库再包一层
 - **一键 command 注册** —— 业务自己挂装饰器 + 调 handler
 - **doc.md 内容生成** —— 业务自己写 doc.md，路径注册到 manager，handler 读到就附加
 
@@ -91,7 +91,7 @@ pydantic 配置方案（见 `complaint/config/loader.py` + `models.py`）。考�
 ## API 草图（待实现）
 
 ```python
-# _shared/config/toml_manager.py
+# config/toml_manager.py
 from pathlib import Path
 from typing import Callable, Generic, TypeVar
 
@@ -202,7 +202,7 @@ per-guild 区分**。当前清单里没有模糊地带；如果将来
 
 | 文件 | 改动 | 备注 |
 |---|---|---|
-| `_shared/config/toml_manager.py` | 新增 | 通用 toml IO 框架 |
+| `config/toml_manager.py` | 新增 | 通用 toml IO 框架 |
 | `odysseia_ticket_bot/complaint/config/loader.py` | 改用新框架 | 第一个验证用户 |
 | `odysseia_ticket_bot/complaint/config/models.py` | 微调 | 加 merge 标记（如需） |
 | `role_bot/honor_system/honor_def_models.py` | 新增 | pydantic schema |
@@ -211,5 +211,5 @@ per-guild 区分**。当前清单里没有模糊地带；如果将来
 | `role_bot/data/honor_{guild_id}.toml` | 新增 | 实际配置数据 |
 | `role_bot/docs/honor-doc.md` | 新增 | AI 友好说明文档（handler 通过 `manager.read_doc()` 读；放 `docs/` 而非 `data/`，跟代码一起进 git + 被 IDE 索引） |
 
-> 改 `_shared/` 后要走 git subtree pull/push 流程（见 workspace 根目录的 `subtree-workflow.md`），
-> 三个 bot 仓库才能拿到新文件。
+> 改共享仓库后要走 git subtree pull/push 流程（见维护者 workspace 的 `subtree-workflow.md`），
+> 各 bot 仓库才能拿到新文件。
