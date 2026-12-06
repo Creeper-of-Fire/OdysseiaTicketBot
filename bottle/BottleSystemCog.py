@@ -9,7 +9,7 @@
 4. 后台 task 每 60 秒遍历所有 enabled guild 做 recycle_stale
 
 toml 命令:
-- / /上传配置、/下载配置、/查看配置哈希 走 _shared/ 通用 handler
+- / /上传配置、/下载配置、/查看配置哈希 走 shared/ 通用 handler
 - 配置 invalidate 后下次访问重新 load
 """
 

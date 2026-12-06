@@ -55,7 +55,7 @@ class ComplaintCog(FeatureCog):
         self._counter_service = TicketCounterService()
         self.channel_manager = ComplaintChannelManager.get_instance()
 
-        # 配置管理：使用 _shared/ 通用 toml_manager + handler
+        # 配置管理：使用 shared/ 通用 toml_manager + handler
         self.manager = TomlConfigManager(
             data_dir=Path("data"),
             filename_pattern="complaint_{guild_id}.toml",

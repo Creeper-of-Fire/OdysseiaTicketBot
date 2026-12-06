@@ -53,7 +53,7 @@ def _registered_cog_classes() -> list[type]:
     )
 
 
-# helper 自身与 shared/ 子树不参与扫描（后者是 _shared 的副本，另仓管理）
+# helper 自身与 shared/ 子树不参与扫描（后者是 cof-discord-bots-shared 的副本，另仓管理）
 SCAN_SKIP = {"shared", "__pycache__", ".venv", "data", ".claude", ".idea"}
 
 
