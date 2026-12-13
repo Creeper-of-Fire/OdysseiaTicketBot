@@ -1,16 +1,23 @@
 """bottle 系统 cog 入口。
 
-启动流程:
-1. setup_hook 遍历 bot.guilds,逐 guild 调 self._try_enable(guild_id)
-2. _try_enable:调 selfManager.load(guild_id) 加载 toml
-   - ValidationError / ValueError → logger.exception,该 guild 跳过
-   - 成功 → 缓存 config,创建 BottleService
-3. cog_load:注册 BottlePanelView(常驻) + 启动 recycle_loop 后台 task
-4. 后台 task 每 60 秒遍历所有 enabled guild 做 recycle_stale
+启用流程(纯 lazy,不依赖 bot.guilds):
+1. cog_load:注册常驻 BottlePanelView + 启动 recycle_loop 后台 task
+2. service_for(guild_id) 是唯一入口:首次调用时 load toml + 建 BottleService + 缓存
+   - 刻意不在 cog_load 里遍历 bot.guilds —— setup_hook 阶段 bot.guilds 必为空,
+     eager 遍历等于永远空转(面板按钮全废 + 认领超时永不回海)
+   - 配置缺失 / 解析失败 / 校验失败 → logger.exception(带完整路径 + pydantic 详情)
+     + 抛 BottleConfigError(消息不含路径,由 panel 转成用户友好提示)
+3. recycle_loop 每 60 秒遍历 config.GUILD_IDS,逐个 service_for() 做 recycle_stale
+   (只处理认领超时回海;海里不再过期)
+
+用户入口:
+- `/漂流瓶`(不带参数、不需要 manage_channels):发一条 ephemeral 的私人面板,
+  面板内容由 panel.py 的入口视图提供,这里只负责调它
 
 toml 命令:
-- / /上传配置、/下载配置、/查看配置哈希 走 shared/ 通用 handler
-- 配置 invalidate 后下次访问重新 load
+- 上传配置 / 下载配置 / 查看配置哈希 走 shared/ 通用 handler
+- 上传后只 _invalidate(guild_id) 清缓存,不 eager 重载 —— 首次上传的写盘发生在
+  用户点「确认写入」之后,eager 加载必然落空;下次 service_for() 会重新读盘
 """
 
 from __future__ import annotations
@@ -18,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -35,14 +42,37 @@ from shared.config.toml_manager import TomlConfigManager
 from utility.command_naming import prefixed_group
 from utility.feature_cog import FeatureCog
 
-from .bottle_config import BottleConfig
-from .panel import BottlePanelView
+from .bottle_config import BottleConfig, BottleConfigError
+from .panel import BottlePanelView, error_feedback, send_private_panel
 from .service import BottleDataManager, BottleService
 
 if TYPE_CHECKING:
     from main import TicketBot
 
+    from .models import Bottle
+
 logger = logging.getLogger(__name__)
+
+# 「手动过期」autocomplete 的池子状态标签。刻意不含 expired:过期池里的瓶子
+# 已经没有"可过期"的动作,列出来只会让 admin 选中后吃报错 —— 许愿者已撤回的瓶子
+# (expired 池里 withdrawn_at 非空)因此也一并被排除。
+_AUTOCOMPLETE_STATE_LABELS = {
+    "available": "海里",
+    "claimed": "认领中",
+    "completed": "已完成",
+}
+
+# claimed 池里认领者已点「我做完了」(submitted_at 非空)、等许愿者确认的瓶子。
+_PENDING_CONFIRM_LABEL = "待确认"
+
+def _autocomplete_state_label(pool_name: str, bottle: "Bottle") -> str | None:
+    """autocomplete 候选的状态标签;None = 这个池子不列(expired 池没有可过期的动作)。"""
+    state = _AUTOCOMPLETE_STATE_LABELS.get(pool_name)
+    if state is None:
+        return None
+    if pool_name == "claimed" and bottle.submitted_at is not None:
+        return _PENDING_CONFIRM_LABEL
+    return state
 
 
 class BottleSystemCog(FeatureCog):
@@ -57,8 +87,10 @@ class BottleSystemCog(FeatureCog):
     def __init__(self, bot: "TicketBot"):
         super().__init__(bot)
 
-        self._configs: dict[int, BottleConfig] = {}
+        # 唯一的 per-guild 缓存:service 本身持有 config,不再单独存一份
         self._services: dict[int, BottleService] = {}
+        # 已记录过"配置缺失 / 非法"完整堆栈的 guild,避免 60 秒一轮的 recycle_loop 刷屏
+        self._unconfigured_guilds: set[int] = set()
         self._data_manager = BottleDataManager.get_instance(logger=self.logger)
 
         self.toml_manager = TomlConfigManager(
@@ -68,80 +100,117 @@ class BottleSystemCog(FeatureCog):
             doc_path=self.DOC_PATH,
         )
 
-        # 注册常驻 panel view(持久化,bot 重启后按钮仍可用)
-        self.bot.add_view(BottlePanelView(self))
-        self.logger.info("BottlePanelView 已注册")
-
-    # ----- guild 启停 -----
-
-    def is_enabled(self, guild_id: int) -> bool:
-        return guild_id in self._services
-
-    def _try_enable(self, guild_id: int) -> bool:
-        """尝试加载 toml 并启用该 guild。失败 → False,logger.exception。"""
-        try:
-            cfg = self.toml_manager.load(guild_id)
-        except (ValidationError, ValueError) as e:
-            self.logger.exception(
-                "guild %s bottle 配置缺失或非法,该 guild bottle 功能禁用: %s",
-                guild_id, e,
-            )
-            return False
-        self._configs[guild_id] = cfg
-        self._services[guild_id] = BottleService(self._data_manager, guild_id, cfg)
-        self.logger.info("guild %s bottle 已启用(max_held=%d)", guild_id, cfg.max_held_per_user)
-        return True
-
-    def _invalidate(self, guild_id: int) -> None:
-        """toml 更新后清缓存,下次访问重新 load。"""
-        self._configs.pop(guild_id, None)
-        self._services.pop(guild_id, None)
+    # ----- per-guild service(lazy,唯一入口) -----
 
     def service_for(self, guild_id: int) -> BottleService:
-        """取 service;若该 guild 之前缺配置被禁用,这里 lazy 尝试启用一次。"""
+        """取该 guild 的 BottleService;首次调用时 load toml 并缓存。
+
+        唯一入口。bot 重启后 setup_hook 阶段 bot.guilds 必为空,所以这里只按
+        guild_id 读磁盘,不依赖 bot 端已知的 guild 列表。
+
+        Raises:
+            BottleConfigError: 该 guild 的 toml 缺失 / 解析失败 / 校验失败。
+                消息刻意不含文件路径(会被 panel 回显给用户),完整路径与
+                pydantic 校验详情只写日志。
+        """
         svc = self._services.get(guild_id)
         if svc is not None:
             return svc
-        if self._try_enable(guild_id):
-            return self._services[guild_id]
-        raise RuntimeError(
-            f"guild {guild_id} bottle 配置缺失或非法,功能未启用。"
-            f"请检查 data/bottle_{guild_id}.toml,参考 docs/bottle-doc.md。"
+
+        try:
+            cfg = self.toml_manager.load(guild_id)
+        except (ValidationError, ValueError) as e:
+            if guild_id not in self._unconfigured_guilds:
+                self._unconfigured_guilds.add(guild_id)
+                self.logger.exception(
+                    "guild %s 漂流瓶 toml 缺失或非法(文件 %s): %s",
+                    guild_id, self.toml_manager.path_for(guild_id), e,
+                )
+            else:
+                self.logger.debug(
+                    "guild %s 漂流瓶 toml 仍缺失或非法(已记录过完整堆栈,不重复)",
+                    guild_id,
+                )
+            raise BottleConfigError(
+                f"服务器 {guild_id} 的漂流瓶配置缺失或非法,请管理员先上传配置。"
+            ) from e
+
+        svc = BottleService(self._data_manager, guild_id, cfg)
+        self._services[guild_id] = svc
+        self._unconfigured_guilds.discard(guild_id)
+        self.logger.info(
+            "guild %s 漂流瓶配置已加载(max_held=%d)", guild_id, cfg.max_held_per_user,
         )
+        return svc
+
+    def _invalidate(self, guild_id: int) -> None:
+        """toml 更新后清缓存,下次 service_for() 重新读盘。
+
+        刻意不做 eager 重载:首次上传的写盘发生在用户点「确认写入」之后,
+        这里 eager 加载必然落空。
+        """
+        self._services.pop(guild_id, None)
+        # 配置变了,下次若仍然非法要重新完整记录一次
+        self._unconfigured_guilds.discard(guild_id)
 
     # ----- lifecycle -----
 
     async def cog_load(self):
-        """遍历所有 guild 尝试启用 + 启动后台回收 task。"""
-        for guild in self.bot.guilds:
-            self._try_enable(guild.id)
+        """注册常驻 panel view + 启动后台回收 task。
+
+        刻意不遍历 bot.guilds 做启用:setup_hook 阶段 bot.guilds 必为空,
+        启用统一交给 service_for() 的 lazy 路径。
+        """
+        self.bot.add_view(BottlePanelView(self))
+        self.logger.info("常驻漂流瓶面板 View 已注册")
 
         if not self.recycle_loop.is_running():
             self.recycle_loop.start()
 
     async def cog_unload(self):
-        if self.recycle_loop.is_running():
-            self.recycle_loop.cancel()
-            try:
-                await self.recycle_loop
-            except (asyncio.CancelledError, Exception):
-                pass
+        loop = self.recycle_loop
+        if loop.is_running():
+            loop.cancel()
+        # discord.py 2.7.1 的 tasks.Loop 没有 __await__,直接 `await loop` 会抛
+        # TypeError;要等真正收尾只能 await 底层的 asyncio.Task。
+        task = loop._task
+        if task is None or task.done():
+            return
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass  # cancel 之后的正常收尾
+        except Exception:
+            self.logger.exception("recycle_loop 停止时出错")
 
     @tasks.loop(seconds=60)
     async def recycle_loop(self):
-        """每 60 秒遍历所有 enabled guild 做 recycle_stale。"""
-        """每 60 秒(默认)遍历所有 enabled guild 做 recycle_stale。"""
-        for guild_id, svc in list(self._services.items()):
+        """每 60 秒遍历 config.GUILD_IDS 做 recycle_stale。"""
+        for guild_id in sorted(config.GUILD_IDS):
+            already_unconfigured = guild_id in self._unconfigured_guilds
             try:
-                reclaimed, expired = await svc.recycle_stale()
-                if reclaimed or expired:
+                svc = self.service_for(guild_id)
+            except BottleConfigError:
+                if not already_unconfigured:
                     self.logger.info(
-                        "guild %s recycle: 回收 %d (回海), %d (过期)",
-                        guild_id, reclaimed, expired,
+                        "guild %s 漂流瓶未配置或配置非法,本轮回收跳过"
+                        "(同一份配置不再重复记录)",
+                        guild_id,
                     )
+                continue
+
+            try:
+                # 契约:recycle_stale() 只处理认领超时回海,返回**单个 int**(回海数量)。
+                reclaimed = await svc.recycle_stale()
             except Exception:
                 self.logger.exception(
-                    "guild %s recycle 失败,该 guild 暂时跳过", guild_id,
+                    "guild %s recycle 失败(ERROR:该 guild 本轮暂时跳过)", guild_id,
+                )
+                continue
+
+            if reclaimed:
+                self.logger.info(
+                    "guild %s recycle: 认领超时回海 %d 个", guild_id, reclaimed,
                 )
 
     @recycle_loop.before_loop
@@ -149,6 +218,23 @@ class BottleSystemCog(FeatureCog):
         await self.bot.wait_until_ready()
 
     # ----- slash commands -----
+
+    # 普通用户入口:不带参数、不进 admin 组(那个组有 manage_channels 权限要求)。
+    # 刻意用 app_commands.guilds 而不是 app_commands.command(guild_ids=...):
+    # module 级 command() 装饰器**不接受** guild_ids(只认 name / description / nsfw /
+    # auto_locale_strings / extras),传了会在 import 期 TypeError、bot 起不来。
+    @app_commands.command(
+        name="漂流瓶",
+        description="唤出你自己的漂流瓶面板(仅你可见)",
+    )
+    @app_commands.guilds(*config.GUILD_IDS)
+    async def cmd_bottle_panel(self, interaction: discord.Interaction):
+        """发一条 ephemeral 的私人面板。
+
+        配置校验 / 视图构造 / 发送全部交给 panel.send_private_panel —— 这里刻意
+        不再自己实现一遍(否则和常驻面板按钮那条路径就是两套真相)。
+        """
+        await send_private_panel(interaction, self, interaction.guild_id)
 
     bottle_group = prefixed_group(
         "漂流瓶管理",
@@ -169,38 +255,113 @@ class BottleSystemCog(FeatureCog):
             await interaction.response.send_message("❌ 无法定位当前频道。", ephemeral=True)
             return
 
-        # 确认该 guild bottle 功能已启用(toml 已加载)
+        # 发布前确认该 guild 配置可用,避免发出一个点了就报错的 panel
         try:
-            svc = self.service_for(gid)
-        except RuntimeError as e:
-            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+            self.service_for(gid)
+        except BottleConfigError:
+            await interaction.response.send_message(
+                "❌ 当前服务器尚未配置漂流瓶功能,请管理员先上传配置。", ephemeral=True,
+            )
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            pool = svc._pool()
+            # 刻意不显示海里 / 已认领 / 已完成的计数:那是发布那一刻的快照,
+            # 永不刷新,会误导用户(看到「海里 0」但实际有瓶子)
             embed = discord.Embed(
                 title="🌊 漂流瓶",
                 description=(
-                    "在这里投放、捞取漂流瓶。\n"
-                    "• 发布者实名,捞到的人可以认领 / 跳过\n"
-                    "• 认领后有完成时限;海里过期后自动作废"
+                    "点下面的按钮,拿到你自己的漂流瓶面板(只有你看得到)。\n"
+                    "• 实名发布心愿,别人随机打捞,捞到可以认领 / 跳过\n"
+                    "• 认领后有完成时限,超时会自动回到海里,给别人新的机会\n"
+                    "• 认领者做完由许愿者确认完成;许愿者随时可以撤回自己的瓶子"
                 ),
                 color=discord.Color.blue(),
             )
-            embed.add_field(name="🌊 海里", value=str(len(pool.available)), inline=True)
-            embed.add_field(name="🤝 已认领", value=str(len(pool.claimed)), inline=True)
-            embed.add_field(name="✅ 已完成", value=str(len(pool.completed)), inline=True)
             view = BottlePanelView(self)
             await channel.send(embed=embed, view=view)
         except discord.Forbidden:
             await interaction.edit_original_response(content="❌ 没有权限在该频道发消息。")
             return
         except Exception as e:
-            self.logger.exception("发布 panel 失败 guild=%s", gid)
-            await interaction.edit_original_response(content=f"❌ 发布失败: {e}")
+            # 统一走 panel 的 error_feedback:业务错误回显业务文案,非预期异常只给
+            # 错误标识 + logger.exception 完整堆栈,绝不回显 str(e)(会泄露内部细节)。
+            await interaction.edit_original_response(
+                content=error_feedback(e, f"发布 panel 失败 guild={gid}")
+            )
             return
         await interaction.edit_original_response(content="✅ Panel 已发布到当前频道。")
+
+    @bottle_group.command(
+        name="手动过期",
+        description="把指定瓶子直接挪进过期池(管理员操作,不可撤销)",
+    )
+    @app_commands.describe(bottle_id="瓶子 ID(输入时会自动列出候选)")
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def cmd_expire_bottle(self, interaction: discord.Interaction, bottle_id: str):
+        gid = interaction.guild_id
+        if gid is None:
+            await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            svc = self.service_for(gid)
+        except BottleConfigError:
+            await interaction.edit_original_response(
+                content="❌ 当前服务器尚未配置漂流瓶功能,请管理员先上传配置。"
+            )
+            return
+
+        try:
+            bottle = await svc.expire_bottle(bottle_id=bottle_id, actor_is_admin=True)
+        except Exception as e:
+            # 统一走 panel 的 error_feedback:业务错误回显业务文案;BottleDataCorrupted
+            # (消息里是数据文件路径 / 解析细节)和非预期异常只给错误标识。
+            # 原来的 except BottleError 会把 BottleDataCorrupted 的内部路径回显给 admin。
+            await interaction.edit_original_response(
+                content=error_feedback(e, f"手动过期失败 guild={gid} bottle={bottle_id}")
+            )
+            return
+
+        await interaction.edit_original_response(
+            content=f"✅ 瓶子「{bottle.title}」已挪进过期池。"
+        )
+
+    @cmd_expire_bottle.autocomplete("bottle_id")
+    async def _autocomplete_bottle_id(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """从该 guild 的 available / claimed / completed 池子列候选;配置缺失 → 空列表。
+
+        刻意不列 expired 池:那里的瓶子已经没有"可过期"的动作,列出来只会让 admin
+        选中后吃「已经在过期池里」的报错 —— 许愿者已撤回的瓶子(withdrawn_at 非空)
+        也在 expired 池里,一并被排除。claimed 池里 submitted_at 非空的标「待确认」,
+        与「认领中」区分开。日志由 service_for() 负责:首次完整堆栈,重复只 debug。
+        """
+        gid = interaction.guild_id
+        if gid is None:
+            return []
+        try:
+            svc = self.service_for(gid)
+        except BottleConfigError:
+            return []
+
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for pool_name, b in svc.list_bottles():
+            state = _autocomplete_state_label(pool_name, b)
+            if state is None:
+                continue  # expired 池(含已撤回):没有"可过期"的动作,列出来只会让 admin 吃报错
+            if needle and needle not in b.title.lower() and needle not in b.id.lower():
+                continue
+            label = f"{b.title} · {state} · {b.id[:8]}"
+            if len(label) > 100:  # discord Choice.name 上限 100 字符
+                label = label[:99] + "…"
+            choices.append(app_commands.Choice(name=label, value=b.id))
+            if len(choices) >= 25:  # discord autocomplete 上限 25 条
+                return choices
+        return choices
 
     @bottle_group.command(
         name="上传配置",
@@ -217,8 +378,6 @@ class BottleSystemCog(FeatureCog):
         toml_file: discord.Attachment,
         hash_str: str | None = None,
     ):
-        # 先按现有规则跑(可能 invalidate 缓存),handler 内部不会改 cog 状态
-        # 我们在调用前记录 guild_id,handler 写盘成功后我们 invalidate
         gid = interaction.guild_id
         await handle_toml_upload(
             interaction,
@@ -228,11 +387,10 @@ class BottleSystemCog(FeatureCog):
             label="bottle",
             permission_check=None,
         )
-        # handle_toml_upload 成功后会 send_message,所以这里的 invalidate 应该只
-        # 在没抛错时执行;但 handler 已经 send 完,我们在 followup 上发 invalidate 结果。
+        # 只清缓存,不 eager 重载:首次上传的写盘发生在用户点「确认写入」之后,
+        # eager 加载必然落空;下次 service_for() 会重新读盘,两种时序都正确。
         if gid is not None:
             self._invalidate(gid)
-            self._try_enable(gid)
 
     @bottle_group.command(
         name="下载配置",

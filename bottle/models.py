@@ -4,14 +4,17 @@
 - 状态不是字段,是位置(物理位置 = 当前所在的池子)。
 - 4 个池子:available(海里) / claimed(被捞走) / completed / expired。
 - 不引入 state pattern / discriminated union,纯 list-of-bottle。
+- 「待确认」不是新池子:瓶子仍在 claimed 池,用 submitted_at 非空表示
+  (认领流程内的标记,不改变位置)。
+- expired 池有两种来源,用 withdrawn_at 区分:非空 = 许愿者撤回,空 = 管理员手动过期。
 """
 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def _new_id() -> str:
@@ -19,18 +22,42 @@ def _new_id() -> str:
 
 
 def _now() -> datetime:
-    return datetime.utcnow()
+    """当前 UTC 时间(tz-aware)。Python 3.12+ 已弃用 datetime.utcnow()。"""
+    return datetime.now(timezone.utc)
+
+
+# 所有时间字段必须 tz-aware,否则跟 now() 比较会直接抛 TypeError。
+_TIME_FIELDS = (
+    "created_at",
+    "claimed_at",
+    "submitted_at",
+    "completed_at",
+    "withdrawn_at",
+    "claim_expires_at",
+)
 
 
 class Bottle(BaseModel):
     """单条瓶子记录。
 
-    时间戳:
-    - created_at / bottle_expires_at: 由 release() 写入,前者创建时间,后者海里过期时间。
-    - claimed_at / claim_expires_at: 由 claim() 写入,前者认领时间,后者认领超时回海里的时间。
+    时间戳(全部 tz-aware UTC):
+    - created_at: 由 release() 写入,创建时间。
+    - claimed_at / claim_expires_at: 由 claim() 写入,前者认领时间,
+      后者认领超时回海里的时间。
+    - submitted_at: 由 submit_completion() 写入(认领者点「我做完了」),
+      由 reject_completion() / 回海逻辑清空。瓶子仍在 claimed 池。
     - completed_at: 由 complete() 写入。
+    - withdrawn_at: 由 withdraw() 写入(许愿者撤回)。expired 池里靠它区分
+      「许愿者撤回」与「管理员手动过期」。
 
-    竞态检查靠 claim() 内部"读 → 校验 → 写"在 AsyncGuildDataManager 的 asyncio.Lock 内完成。
+    海里没有过期时间:心愿不该因为没人捞就静默消失(许愿者不知道、没控制权、没通知)。
+
+    claim_deadline_days: 发布时用户填的认领时限(天),claim() 据此算 claim_expires_at。
+    previous_claimers: 认领超时回海 / 认领者主动放弃时把当时的 claimer_id 追加进来,
+        保留认领历史(回海后 claimer_id 会被清空,没有这个字段历史就被静默丢弃了)。
+
+    并发安全由 BottleService 实例级 asyncio.Lock 保证 —— "读 → 校验 → 写" 全程在锁内。
+    AsyncGuildDataManager 的 ensure_guild / save_data 本身不持有任何锁。
     """
 
     id: str = Field(default_factory=_new_id)
@@ -41,9 +68,26 @@ class Bottle(BaseModel):
     claimer_id: str | None = None
     created_at: datetime = Field(default_factory=_now)
     claimed_at: datetime | None = None
+    submitted_at: datetime | None = None
     completed_at: datetime | None = None
-    bottle_expires_at: datetime
+    withdrawn_at: datetime | None = None
     claim_expires_at: datetime | None = None
+    claim_deadline_days: int = Field(..., ge=1)
+    previous_claimers: list[str] = Field(default_factory=list)
+
+    @field_validator(*_TIME_FIELDS)
+    @classmethod
+    def _reject_naive_datetime(cls, value: datetime | None) -> datetime | None:
+        """时间字段必须是 tz-aware。
+
+        naive 时间戳说明数据文件来自旧版本或被写坏 —— 这里明确报错,
+        不做"当作 UTC"的猜测兜底(那会掩盖数据问题)。
+        """
+        if value is not None and (value.tzinfo is None or value.tzinfo.utcoffset(value) is None):
+            raise ValueError(
+                f"时间字段必须是 tz-aware datetime,收到 naive 时间戳 {value.isoformat()!r}。"
+            )
+        return value
 
 
 class GuildBottlePool(BaseModel):
