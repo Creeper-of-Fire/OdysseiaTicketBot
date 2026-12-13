@@ -897,14 +897,20 @@ class PublishModal(ui.Modal, title="发布漂流瓶"):
     pydantic / service 校验。
     """
 
-    title_input = ui.TextInput(label="标题", max_length=100)
-    content_input = ui.TextInput(
-        label="内容", style=discord.TextStyle.paragraph, max_length=500
+    # discord.py 2.6+ 起 TextInput 的 label 参数已弃用,改成 ui.Label 顶层布局组件
+    # 包裹(discord/ui/text_input.py 的 deprecated 标注;Modal._refresh 对 type 18
+    # 递归回填,walk_children 能穿透到内部 TextInput)。取值路径随之变成
+    # <label 实例>.component.value。Label.text 上限 45 字符,这里的文案都在范围内。
+    title_input = ui.Label(text="标题", component=ui.TextInput(max_length=100))
+    content_input = ui.Label(
+        text="内容",
+        component=ui.TextInput(style=discord.TextStyle.paragraph, max_length=500),
     )
     # max_length 必须覆盖 MAX_DAYS 的位数(3650 -> 4 位),否则 admin 在 toml 配
     # 1000+ 天时预填值超长,modal 直接发不出去。
-    claim_deadline_days_input = ui.TextInput(
-        label="认领后完成时限(天,覆盖 toml 默认)", max_length=len(str(MAX_DAYS))
+    claim_deadline_days_input = ui.Label(
+        text="认领后完成时限(天,覆盖 toml 默认)",
+        component=ui.TextInput(max_length=len(str(MAX_DAYS))),
     )
 
     def __init__(self, cog: "BottleSystemCog", guild_id: int):
@@ -913,15 +919,16 @@ class PublishModal(ui.Modal, title="发布漂流瓶"):
         self.guild_id = guild_id
 
         # 天数预填值必须读 toml,不能写死在类属性里(admin 改了 toml 要真的生效)。
-        # 已确认 discord.py 2.7.1 的行为(discord/ui/modal.py:_init_children + view.py:235):
-        # super().__init__() 里 Modal._init_children() 把类属性 TextInput deepcopy 成实例属性
-        # 并 setattr 到 self,所以下面改的是本实例的副本,不会污染类属性 / 其他 modal 实例。
+        # 已确认 discord.py 2.7.1 的行为(discord/ui/modal.py:_init_children):
+        # super().__init__() 里 Modal._init_children() 把类属性 Item(Label 同样是 Item)
+        # deepcopy 成实例属性并 setattr 到 self,所以下面改的是本实例的副本,
+        # 不会污染类属性 / 其他 modal 实例。
         cfg = cog.service_for(guild_id).config
-        self.claim_deadline_days_input.default = str(cfg.claim_deadline_days_default)
+        self.claim_deadline_days_input.component.default = str(cfg.claim_deadline_days_default)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            deadline = int(self.claim_deadline_days_input.value)
+            deadline = int(self.claim_deadline_days_input.component.value)
         except ValueError:
             await interaction.response.send_message("❌ 天数格式错误:请填写整数。", ephemeral=True)
             return
@@ -936,13 +943,13 @@ class PublishModal(ui.Modal, title="发布漂流瓶"):
             title="📮 确认发布这个瓶子?",
             color=discord.Color.orange(),
         )
-        embed.add_field(name="标题", value=self.title_input.value, inline=False)
-        embed.add_field(name="内容", value=self.content_input.value, inline=False)
+        embed.add_field(name="标题", value=self.title_input.component.value, inline=False)
+        embed.add_field(name="内容", value=self.content_input.component.value, inline=False)
         embed.add_field(name="认领时限", value=f"{deadline} 天后", inline=True)
         view = PublishConfirmView(
             self.cog, self.guild_id,
-            title=self.title_input.value,
-            content=self.content_input.value,
+            title=self.title_input.component.value,
+            content=self.content_input.component.value,
             claim_deadline_days=deadline,
         )
         # 保存 message 引用:on_timeout 要靠它把按钮置灰
@@ -1163,14 +1170,17 @@ class DrawBottleView(ui.View):
 class MessageModal(ui.Modal, title="发送私信"):
     """通过瓶子给对方发 DM 的 modal。
 
-    提示文案写在 label 里——DM 失败时友好的"对方可能关闭了私信"提示由 on_submit 完成。
+    DM 失败时友好的"对方可能关闭了私信"提示由 on_submit 完成。
     """
 
-    message_input = ui.TextInput(
-        label="消息内容",
-        style=discord.TextStyle.paragraph,
-        max_length=1000,
-        placeholder="说点什么吧～",
+    # TextInput 的 label 参数在 discord.py 2.6+ 已弃用,改用 ui.Label 包裹。
+    message_input = ui.Label(
+        text="消息内容",
+        component=ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            max_length=1000,
+            placeholder="说点什么吧～",
+        ),
     )
 
     def __init__(self, target_user_id: str):
@@ -1178,7 +1188,7 @@ class MessageModal(ui.Modal, title="发送私信"):
         self.target_user_id = target_user_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        content = self.message_input.value.strip()
+        content = self.message_input.component.value.strip()
         if not content:
             await interaction.response.send_message("❌ 消息内容不能为空。", ephemeral=True)
             return
