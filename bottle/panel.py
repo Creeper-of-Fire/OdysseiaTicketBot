@@ -1650,7 +1650,11 @@ class MessageModal(ui.Modal, title="发送私信"):
             )
             return
 
+        # 成功反馈必须把原文带上:这条消息在 DM 里是持久的(ephemeral 状态由初始
+        # defer 决定,DM 上下文又刻意不传),只留一句「已 DM 给 X」会让私信里堆满
+        # 没有信息量的确认。带上原文后它变成「我发给谁、发了什么」的记录,留着有意义。
+        # 长度安全:content 上限 1000(TextInput max_length)+ 前缀远小于 2000。
         await interaction.followup.send(
-            f"✅ 已 DM 给 {target.mention}。",
+            f"✅ 已 DM 给 {target.mention}\n\n{content}",
             **_ephemeral_kwargs(interaction),
         )
