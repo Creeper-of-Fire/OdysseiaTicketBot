@@ -11,7 +11,7 @@
    (只处理认领超时回海;海里不再过期)
 
 用户入口:
-- `/漂流瓶`(不带参数、不需要 manage_channels):发一条 ephemeral 的私人面板,
+- `/漂流瓶 面板`(不需要 manage_channels):发一条 ephemeral 的私人面板;
   面板内容由 panel.py 的入口视图提供,这里只负责调它
 
 toml 命令:
@@ -219,36 +219,41 @@ class BottleSystemCog(FeatureCog):
 
     # ----- slash commands -----
 
-    # 普通用户入口:不带参数、不进 admin 组(那个组有 manage_channels 权限要求)。
-    # 刻意用 app_commands.guilds 而不是 app_commands.command(guild_ids=...):
-    # module 级 command() 装饰器**不接受** guild_ids(只认 name / description / nsfw /
-    # auto_locale_strings / extras),传了会在 import 期 TypeError、bot 起不来。
-    @app_commands.command(
-        name="漂流瓶",
-        description="唤出你自己的漂流瓶面板(仅你可见)",
-    )
-    @app_commands.guilds(*config.GUILD_IDS)
-    async def cmd_bottle_panel(self, interaction: discord.Interaction):
-        """发一条 ephemeral 的私人面板。
-
-        配置校验 / 视图构造 / 发送全部交给 panel.send_private_panel —— 这里刻意
-        不再自己实现一遍(否则和常驻面板按钮那条路径就是两套真相)。
-        """
-        await send_private_panel(interaction, self, interaction.guild_id)
-
+    # 一个组收敛所有入口:用户入口是「面板」,admin 运维命令是同组下的其他子命令。
+    # 组名走 prefixed_group(前缀轮子);组本身**不设** default_permissions —— 否则
+    # 普通用户连「面板」都看不到。admin 子命令各自补 default_permissions + checks。
     bottle_group = prefixed_group(
-        "漂流瓶管理",
-        description="漂流瓶系统管理(toml / 面板)",
+        "漂流瓶",
+        description="漂流瓶:你的心愿面板,以及管理操作",
         guild_ids=[gid for gid in config.GUILD_IDS],
-        default_permissions=discord.Permissions(manage_channels=True),
     )
 
-    @bottle_group.command(name="发布面板", description="在当前频道发布常驻 panel")
-    @app_commands.checks.has_permissions(manage_channels=True)
-    async def cmd_post_panel(self, interaction: discord.Interaction):
+    @bottle_group.command(
+        name="面板",
+        description="打开你自己的漂流瓶面板(仅你可见);管理员可发布公开入口",
+    )
+    @app_commands.rename(public="公开")
+    @app_commands.describe(public="把公开入口面板发布到当前频道(需要管理频道权限)")
+    async def cmd_panel(self, interaction: discord.Interaction, public: bool = False):
+        """默认发 ephemeral 私人面板;public=True 时(admin)往当前频道发常驻入口面板。
+
+        发布公开面板是「面板」的一个选项而不是独立命令 —— 入口越少越好。admin 的
+        运维命令(手动过期 / toml 配置)仍各占一个子命令,因为它们需要的参数不同,
+        硬塞进同一个命令会变成一堆「选了某个操作才用得上」的可选参数。
+        """
         gid = interaction.guild_id
         if gid is None:
             await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
+            return
+
+        if not public:
+            # 配置校验 / 视图构造 / 发送全在 panel.send_private_panel,这里不重复实现
+            # (否则和常驻面板按钮那条路径就是两套真相)。
+            await send_private_panel(interaction, self, gid)
+            return
+
+        if not interaction.user.guild_permissions.manage_channels:
+            await interaction.response.send_message("❌ 仅管理员可用。", ephemeral=True)
             return
         channel = interaction.channel
         if channel is None:
@@ -287,10 +292,10 @@ class BottleSystemCog(FeatureCog):
             # 统一走 panel 的 error_feedback:业务错误回显业务文案,非预期异常只给
             # 错误标识 + logger.exception 完整堆栈,绝不回显 str(e)(会泄露内部细节)。
             await interaction.edit_original_response(
-                content=error_feedback(e, f"发布 panel 失败 guild={gid}")
+                content=error_feedback(e, f"发布公开面板失败 guild={gid}")
             )
             return
-        await interaction.edit_original_response(content="✅ Panel 已发布到当前频道。")
+        await interaction.edit_original_response(content="✅ 公开入口面板已发布到当前频道。")
 
     @bottle_group.command(
         name="手动过期",
@@ -417,6 +422,16 @@ class BottleSystemCog(FeatureCog):
             label="bottle",
             permission_check=None,
         )
+
+    # admin 子命令:UI 层过滤(default_permissions,无权限的用户在自动补全里看不到)
+    # + 运行时拒绝(checks),双保险。
+    # ManagedGroup.command() 的签名不透传 default_permissions(只认 name / description /
+    # nsfw / auto_locale_strings / extras),所以装饰后手动赋值到 Command 实例 ——
+    # 已实测 Command 实例上可赋值,discord.py 同步命令时会读这个属性。
+    cmd_expire_bottle.default_permissions = discord.Permissions(manage_channels=True)
+    cmd_upload_config.default_permissions = discord.Permissions(manage_channels=True)
+    cmd_download_config.default_permissions = discord.Permissions(manage_channels=True)
+    cmd_view_hash.default_permissions = discord.Permissions(manage_channels=True)
 
 
 async def setup(bot: "TicketBot"):

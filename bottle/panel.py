@@ -278,7 +278,7 @@ class BottlePanelView(ui.View):
         await interaction.response.send_message(
             (
                 "📦 **漂流瓶配置管理**\n\n"
-                "以下命令都在「漂流瓶管理」命令组下:\n"
+                "以下命令都在「漂流瓶」命令组下:\n"
                 "• 「上传配置」— 上传新的 toml(需要 SHA-256 校验)\n"
                 "• 「下载配置」— 下载当前 toml + 教程\n"
                 "• 「查看配置哈希」— 查看当前 SHA-256\n\n"
@@ -303,7 +303,7 @@ async def send_private_panel(
     except BottleConfigError:
         await interaction.response.send_message(
             "❌ 本服务器漂流瓶未配置或配置非法,"
-            "请管理员在「漂流瓶管理」命令组下运行「上传配置」。",
+            "请管理员在「漂流瓶」命令组下运行「上传配置」。",
             ephemeral=True,
         )
         return
@@ -392,7 +392,7 @@ class BottleEntryView(ui.View):
         except BottleConfigError:
             await interaction.response.send_message(
                 "❌ 本服务器漂流瓶未配置或配置非法,"
-                "请管理员在「漂流瓶管理」命令组下运行「上传配置」。",
+                "请管理员在「漂流瓶」命令组下运行「上传配置」。",
                 ephemeral=True,
             )
             return
