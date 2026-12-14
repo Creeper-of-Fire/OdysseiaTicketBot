@@ -1234,6 +1234,7 @@ class BottleDetailView(ui.View):
                 target_user_id=target_id,
                 guild_id=self.guild_id,
                 bottle_id=self.bottle_id,
+                bottle_title=bottle.title if bottle else None,
             )
         )
 
@@ -1584,13 +1585,22 @@ class MessageModal(ui.Modal, title="发送私信"):
         ),
     )
 
-    def __init__(self, target_user_id: str, guild_id: int, bottle_id: str):
+    def __init__(
+        self,
+        target_user_id: str,
+        guild_id: int,
+        bottle_id: str,
+        bottle_title: str | None = None,
+    ):
         super().__init__(timeout=300)
         self.target_user_id = target_user_id
         # guild_id / bottle_id 只用来给对方 DM 挂「↩️ 回复」按钮:对方点一下
         # 就能直接弹这个 modal 回话,不用回服务器翻面板。
         self.guild_id = guild_id
         self.bottle_id = bottle_id
+        # 存底 DM 里写「关于哪个心愿」用。由调用方从手里已有的 bottle 对象直接传,
+        # 不在这里查 service —— 为一条存底引入配置加载 / 异常路径不划算。
+        self.bottle_title = bottle_title
 
     async def on_submit(self, interaction: discord.Interaction):
         content = self.message_input.component.value.strip()
@@ -1658,3 +1668,24 @@ class MessageModal(ui.Modal, title="发送私信"):
             f"✅ 已 DM 给 {target.mention}\n\n{content}",
             **_ephemeral_kwargs(interaction),
         )
+
+        # 服务器上下文额外给自己 DM 一份存底:ephemeral 反馈会消失(客户端重启 /
+        # 15 分钟),DM 里留一份才能回看「我给谁、就哪个心愿、发了什么」。
+        # DM 上下文不做 —— 那里的反馈消息本身就是持久的,再发一条是重复。
+        if interaction.guild_id is not None:
+            about = f"(关于「{self.bottle_title}」)" if self.bottle_title else ""
+            receipt = (
+                f"📤 你给 {target.mention}({target.display_name}) "
+                f"发了一条漂流瓶私信{about}:\n\n"
+                f"{content}\n\n"
+                f"—— 来自漂流瓶"
+            )
+            try:
+                await sender.send(receipt)
+            except Exception as e:
+                # 存底失败不能影响已经成功的发送,也不当内部错误 —— 用户只需要知道
+                # 消息送到了。记 info:这是预期内的降级(自己关了 bot 私信等)。
+                logger.info(
+                    "漂流瓶私信存底 DM 发送失败 sender=%s (%s: %s)",
+                    sender.id, type(e).__name__, e,
+                )
