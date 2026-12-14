@@ -2,6 +2,9 @@
 
 每个 guild 一份 `data/bottle_{guild_id}.toml`,所有字段必填、无 default。
 缺字段 → pydantic ValidationError 抛到 cog setup → 该 guild 功能禁用。
+
+sea_lifetime_days 是海里寿命:发布后超过这么多天没被捞走的瓶子沉入 dormant 池,
+许愿者可以一键重新投放回海。
 """
 
 from __future__ import annotations
@@ -40,3 +43,6 @@ class BottleConfig(BaseModel):
     claim_deadline_days_default: int = Field(
         ..., ge=1, le=MAX_DAYS, description="认领后默认完成时限(天)"
     )
+
+    # 海里寿命:超过这么多天没被捞走的瓶子沉入 dormant 池(由 recycle_stale 执行)。
+    sea_lifetime_days: int = Field(..., ge=1, le=MAX_DAYS, description="海里寿命(天):超过这么多天没被捞走的瓶子沉入沉睡池")

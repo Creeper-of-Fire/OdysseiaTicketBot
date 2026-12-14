@@ -8,7 +8,7 @@
    - 配置缺失 / 解析失败 / 校验失败 → logger.exception(带完整路径 + pydantic 详情)
      + 抛 BottleConfigError(消息不含路径,由 panel 转成用户友好提示)
 3. recycle_loop 每 60 秒遍历 config.GUILD_IDS,逐个 service_for() 做 recycle_stale
-   (只处理认领超时回海;海里不再过期)
+   (认领超时回海 + 海里超期沉入沉睡池,返回 RecycleResult)
 
 用户入口:
 - `/漂流瓶 面板`(不需要 manage_channels):发一条 ephemeral 的私人面板;
@@ -61,6 +61,7 @@ _AUTOCOMPLETE_STATE_LABELS = {
     "available": "海里",
     "claimed": "认领中",
     "completed": "已完成",
+    "dormant": "沉睡",
 }
 
 # claimed 池里认领者已点「我做完了」(submitted_at 非空)、等许愿者确认的瓶子。
@@ -201,17 +202,21 @@ class BottleSystemCog(FeatureCog):
                 continue
 
             try:
-                # 契约:recycle_stale() 只处理认领超时回海,返回**单个 int**(回海数量)。
-                reclaimed = await svc.recycle_stale()
+                # 契约:recycle_stale() 返回 RecycleResult(认领超时回海 + 海里超期沉睡)。
+                result = await svc.recycle_stale()
             except Exception:
                 self.logger.exception(
                     "guild %s recycle 失败(ERROR:该 guild 本轮暂时跳过)", guild_id,
                 )
                 continue
 
-            if reclaimed:
+            if result.reclaimed:
                 self.logger.info(
-                    "guild %s recycle: 认领超时回海 %d 个", guild_id, reclaimed,
+                    "guild %s recycle: 认领超时回海 %d 个", guild_id, result.reclaimed,
+                )
+            if result.sunk:
+                self.logger.info(
+                    "guild %s recycle: 海里超期沉入沉睡池 %d 个", guild_id, result.sunk,
                 )
 
     @recycle_loop.before_loop
@@ -354,7 +359,7 @@ class BottleSystemCog(FeatureCog):
     async def _autocomplete_bottle_id(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        """从该 guild 的 available / claimed / completed 池子列候选;配置缺失 → 空列表。
+        """从该 guild 的 available / claimed / completed / dormant 池子列候选;配置缺失 → 空列表。
 
         刻意不列 expired 池:那里的瓶子已经没有"可过期"的动作,列出来只会让 admin
         选中后吃「已经在过期池里」的报错 —— 许愿者已撤回的瓶子(withdrawn_at 非空)

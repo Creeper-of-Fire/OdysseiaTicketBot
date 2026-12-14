@@ -2,11 +2,13 @@
 
 设计原则:
 - 状态不是字段,是位置(物理位置 = 当前所在的池子)。
-- 4 个池子:available(海里) / claimed(被捞走) / completed / expired。
+- 5 个池子:available(海里) / claimed(被捞走) / completed / dormant(沉睡) / expired。
 - 不引入 state pattern / discriminated union,纯 list-of-bottle。
 - 「待确认」不是新池子:瓶子仍在 claimed 池,用 submitted_at 非空表示
   (认领流程内的标记,不改变位置)。
 - expired 池有两种来源,用 withdrawn_at 区分:非空 = 许愿者撤回,空 = 管理员手动过期。
+- dormant = 海里超期沉睡:发布后超过 sea_lifetime_days 没人捞走的瓶子沉到这里,
+  不可捞、别人看不见,只有许愿者能一键重新投放回海。
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ _TIME_FIELDS = (
     "completed_at",
     "withdrawn_at",
     "claim_expires_at",
+    "dormant_at",
 )
 
 
@@ -49,8 +52,11 @@ class Bottle(BaseModel):
     - completed_at: 由 complete() 写入。
     - withdrawn_at: 由 withdraw() 写入(许愿者撤回)。expired 池里靠它区分
       「许愿者撤回」与「管理员手动过期」。
+    - dormant_at: 由 recycle_stale() 写入(海里超期沉入 dormant 池);
+      由 revive_all() 清空(许愿者重新投放回海)。
 
-    海里没有过期时间:心愿不该因为没人捞就静默消失(许愿者不知道、没控制权、没通知)。
+    海里不是无限期漂流:发布后超过 sea_lifetime_days 没人捞走的瓶子会沉入 dormant 池
+    (不可捞、别人看不见),而不是静默消失 —— 瓶子还在,许愿者可以一键重新投放回海。
 
     claim_deadline_days: 发布时用户填的认领时限(天),claim() 据此算 claim_expires_at。
     previous_claimers: 认领超时回海 / 认领者主动放弃时把当时的 claimer_id 追加进来,
@@ -72,6 +78,7 @@ class Bottle(BaseModel):
     completed_at: datetime | None = None
     withdrawn_at: datetime | None = None
     claim_expires_at: datetime | None = None
+    dormant_at: datetime | None = None
     claim_deadline_days: int = Field(..., ge=1)
     previous_claimers: list[str] = Field(default_factory=list)
 
@@ -91,9 +98,14 @@ class Bottle(BaseModel):
 
 
 class GuildBottlePool(BaseModel):
-    """单 guild 的 4 个池子。"""
+    """单 guild 的 5 个池子。
+
+    dormant 刻意用 default_factory 而不是必填:生产数据文件里没有这个键,
+    做成必填会让已有数据整体校验失败被丢弃。
+    """
 
     available: list[Bottle] = Field(default_factory=list)
     claimed: list[Bottle] = Field(default_factory=list)
     completed: list[Bottle] = Field(default_factory=list)
+    dormant: list[Bottle] = Field(default_factory=list)
     expired: list[Bottle] = Field(default_factory=list)

@@ -1,9 +1,9 @@
 """bottle 业务层。
 
-操作单 guild 的 4 池子。
+操作单 guild 的 5 池子(available / claimed / completed / dormant / expired)。
 
 并发模型:所有写操作(release / claim / submit_completion / reject_completion /
-complete / abandon / withdraw / expire_bottle / recycle_stale)的
+complete / abandon / withdraw / expire_bottle / recycle_stale / revive_all)的
 "读 → 校验 → 写" 全程在 BottleService 实例级 asyncio.Lock 内完成。
 注意 AsyncGuildDataManager 的 ensure_guild / save_data **不持有任何锁**(基类只在
 后台落盘任务里用 self._lock),所以并发安全必须由 service 自己保证。
@@ -31,6 +31,20 @@ from .bottle_config import MAX_DAYS, BottleConfig
 from .models import Bottle, GuildBottlePool
 
 logger = logging.getLogger(__name__)
+
+
+# 池子的**唯一**遍历顺序。凡是"遍历所有池子"的地方(list_bottles,以及经由它的
+# _locate / get_counts)都从这里取,不各自硬编码一份元组 —— 加池子时漏改一处
+# 就等于多一套真相。
+_POOL_NAMES = ("available", "claimed", "completed", "dormant", "expired")
+
+# 管理员手动过期能作用的池子:除 expired 外全部。expired 里的瓶子已经没有
+# "可过期"的动作,再挪一次只会让 admin 以为操作生效了。
+_EXPIRABLE_POOL_NAMES = tuple(name for name in _POOL_NAMES if name != "expired")
+
+# 许愿者可以撤回的池子(语义白名单,不是遍历):available / claimed / dormant
+# 的瓶子都还捏在许愿者手里;completed 已完成、expired 已撤回过,一律 _BAD_STATE。
+_WITHDRAWABLE_POOL_NAMES = ("available", "claimed", "dormant")
 
 
 # ============= 错误类型 =============
@@ -88,6 +102,20 @@ class _Verdict:
     @property
     def ok(self) -> bool:
         return self.reason == _ALLOW
+
+
+# ============= recycle 结果(公开) =============
+
+@dataclass(frozen=True)
+class RecycleResult:
+    """一次 recycle_stale() 的结果。
+
+    两个计数刻意分开:它们是两种不同的事件(认领超时回海 vs 海里超期沉睡),
+    合成一个数字会让日志 / 运维看不出到底发生了什么。
+    """
+
+    reclaimed: int  # 认领超时回海的数量
+    sunk: int       # 海里超期沉入 dormant 的数量
 
 
 # ============= DataManager =============
@@ -189,6 +217,24 @@ class BottleService:
                 f"拒绝静默跳过。请人工检查 data/bottle_data.json。"
             )
 
+    @staticmethod
+    def _sea_candidates(
+        pool: GuildBottlePool,
+        exclude_author_id: str | None,
+        exclude_ids: Collection[str] | None,
+    ) -> list[Bottle]:
+        """available 池里「捞得到」的候选(筛选逻辑的唯一实现)。
+
+        pick_random_available(抽一个)与 count_available_for(数几个)共用它 ——
+        「还能捞到几个」和「实际捞到的是不是这一批」必须是同一套判据,否则面板上
+        显示的数量会和真捞出来的结果对不上。
+        """
+        excluded = set(exclude_ids) if exclude_ids else set()
+        return [
+            b for b in pool.available
+            if b.author_id != exclude_author_id and b.id not in excluded
+        ]
+
     def _return_to_sea(self, bottle: Bottle) -> None:
         """把 claimed 池里的瓶子放回海里,保留认领历史。
 
@@ -207,7 +253,7 @@ class BottleService:
     # ----- 判定(唯一真相源) -----
 
     def _locate(self, bottle_id: str) -> tuple[str, Bottle] | None:
-        """跨 4 个池子定位瓶子,返回 (池子名, 池内引用);找不到返回 None。"""
+        """跨 5 个池子定位瓶子,返回 (池子名, 池内引用);找不到返回 None。"""
         for pool_name, b in self.list_bottles():
             if b.id == bottle_id:
                 return pool_name, b
@@ -264,16 +310,17 @@ class BottleService:
         return _Verdict(_ALLOW, pool_name, b)
 
     def _check_withdraw(self, bottle_id: str, user_id: str) -> _Verdict:
-        """「撤回」的判定:瓶子在 available / claimed 池 且 author_id == user_id。
+        """「撤回」的判定:瓶子在 available / claimed / dormant 池 且 author_id == user_id。
 
         completed 池的不能撤回(已完成的不要让它消失);expired 池的不能重复撤回。
+        dormant 池可以撤回:沉在海底的心愿也是「我不想要这个心愿了」,许愿者有最终决定权。
         顺序:位置 → 权限(expired / completed 一律 _BAD_STATE)。
         """
         located = self._locate(bottle_id)
         if located is None:
             return _Verdict(_NOT_FOUND)
         pool_name, b = located
-        if pool_name not in ("available", "claimed"):
+        if pool_name not in _WITHDRAWABLE_POOL_NAMES:
             return _Verdict(_BAD_STATE, pool_name, b)
         if b.author_id != user_id:
             return _Verdict(_DENIED, pool_name, b)
@@ -336,7 +383,7 @@ class BottleService:
     def can_withdraw(self, bottle_id: str, user_id: str) -> bool:
         """该用户能否「撤回」这个瓶子(UI 的唯一真相源)。
 
-        条件:瓶子在 available / claimed 池 且 author_id == user_id。
+        条件:瓶子在 available / claimed / dormant 池 且 author_id == user_id。
         completed / expired 池的瓶子一律 False。不抛异常,查不到返回 False。
         withdraw() 复用它。
         """
@@ -367,7 +414,8 @@ class BottleService:
         之后 claim() 用它算 claim_expires_at。service 层**不会**用 toml 的
         claim_deadline_days_default 覆盖调用方传进来的值 —— 那个值只是 modal 的预填默认值。
 
-        海里没有过期时间:瓶子可以无限期漂在 available 池,直到被认领 / 撤回 / 管理员过期。
+        瓶子漂在 available 池,直到被认领 / 撤回 / 管理员过期 / 超期沉入 dormant
+        (海里寿命由 toml 的 sea_lifetime_days 决定,由 recycle_stale 执行)。
 
         Raises:
             InvalidBottleArgument: claim_deadline_days 不在 1 ~ 3650 之间。
@@ -411,13 +459,9 @@ class BottleService:
 
         多个用户可以同时被打捞到同一个瓶子——只有 claim() 才挪池子,做竞态检查。
         """
-        excluded = set(exclude_ids) if exclude_ids else set()
         async with self._lock:
             pool = self._pool()
-            candidates = [
-                b for b in pool.available
-                if b.author_id != exclude_author_id and b.id not in excluded
-            ]
+            candidates = self._sea_candidates(pool, exclude_author_id, exclude_ids)
             if not candidates:
                 return None
             return random.choice(candidates).model_copy(deep=True)
@@ -620,7 +664,7 @@ class BottleService:
     async def withdraw(self, *, author_id: str, bottle_id: str) -> Bottle:
         """许愿者撤回自己的心愿:挪到 expired 池并写 withdrawn_at。
 
-        available / claimed 都能撤回;completed 的不能撤回(已完成的不要让它消失),
+        available / claimed / dormant 都能撤回;completed 的不能撤回(已完成的不要让它消失),
         expired 的不能重复撤回。
 
         expired 池因此有两种来源,靠 withdrawn_at 区分:非空 = 许愿者撤回,
@@ -660,7 +704,7 @@ class BottleService:
     # ----- 手动过期(管理员) -----
 
     async def expire_bottle(self, *, bottle_id: str, actor_is_admin: bool) -> Bottle:
-        """管理员手动过期:从 available / claimed / completed 拿出,挪到 expired。
+        """管理员手动过期:从 available / claimed / completed / dormant 拿出,挪到 expired。
 
         actor_is_admin 必须由调用方显式传 True —— 这个参数存在的意义就是让"误调用"
         在 service 层直接抛错,而不是静默成功。
@@ -670,7 +714,7 @@ class BottleService:
 
         Raises:
             PermissionDenied: actor_is_admin 不是 True。
-            BottleNotFound: available / claimed / completed 三个池子都找不到,且 expired 里也没有
+            BottleNotFound: 除 expired 外的四个池子都找不到,且 expired 里也没有
                 (消息区分「不存在」与「已经在过期池里」)。
         """
         if not actor_is_admin:
@@ -678,7 +722,7 @@ class BottleService:
 
         async with self._lock:
             pool = self._pool()
-            for attr in ("available", "claimed", "completed"):
+            for attr in _EXPIRABLE_POOL_NAMES:
                 lst = getattr(pool, attr)
                 idx = next((i for i, b in enumerate(lst) if b.id == bottle_id), None)
                 if idx is not None:
@@ -691,7 +735,7 @@ class BottleService:
                     )
                     return bottle
 
-            # 三个池子都没有 → 再查一次 expired:那里没有"可过期"的动作,
+            # 可过期的池子都没有 → 再查一次 expired:那里没有"可过期"的动作,
             # 报「不存在」会让 admin 以为 ID 错了。
             if any(b.id == bottle_id for b in pool.expired):
                 raise BottleNotFound(
@@ -711,11 +755,12 @@ class BottleService:
             "available": [b for b in pool.available if b.author_id == user_id],
             "claimed": [b for b in pool.claimed if b.author_id == user_id],
             "completed": [b for b in pool.completed if b.author_id == user_id],
+            "dormant": [b for b in pool.dormant if b.author_id == user_id],
             "expired": [b for b in pool.expired if b.author_id == user_id],
         }
 
     async def get_my_claimed(self, user_id: str) -> dict[str, list[Bottle]]:
-        """按池子分组返回用户认领过 / 正在认领的瓶子(claimed + completed + expired)。
+        """按池子分组返回用户认领过 / 正在认领的瓶子(claimed + completed + dormant + expired)。
 
         匹配条件是 claimer_id == user_id **或** user_id in previous_claimers:
         认领超时回海后 claimer_id 会被清空,previous_claimers 保留这段历史,
@@ -731,11 +776,12 @@ class BottleService:
         return {
             "claimed": [b for b in pool.claimed if _mine(b)],
             "completed": [b for b in pool.completed if _mine(b)],
+            "dormant": [b for b in pool.dormant if _mine(b)],
             "expired": [b for b in pool.expired if _mine(b)],
         }
 
     def list_bottles(self) -> list[tuple[str, Bottle]]:
-        """返回 [(pool_name, bottle), ...],pool_name ∈ available/claimed/completed/expired。
+        """返回 [(pool_name, bottle), ...],pool_name 的取值见 _POOL_NAMES。
 
         纯读操作,同步,无锁;返回的是池内引用,调用方只读不写。
         跨层调用(cog 的 autocomplete 等)走这里,不要再去碰 _pool()。
@@ -743,12 +789,12 @@ class BottleService:
         pool = self._pool()
         return [
             (pool_name, bottle)
-            for pool_name in ("available", "claimed", "completed", "expired")
+            for pool_name in _POOL_NAMES
             for bottle in getattr(pool, pool_name)
         ]
 
     def find_bottle(self, bottle_id: str) -> Optional[Bottle]:
-        """跨 4 个池子查找瓶子(同步,无锁)。
+        """跨 5 个池子查找瓶子(同步,无锁)。
 
         返回的是池内对象引用,调用方只读不写。
         """
@@ -756,30 +802,53 @@ class BottleService:
         return located[1] if located is not None else None
 
     def get_counts(self) -> dict[str, int]:
-        """4 个池子的数量(同步,无锁)。"""
-        counts = {"available": 0, "claimed": 0, "completed": 0, "expired": 0}
+        """5 个池子的数量(同步,无锁)。"""
+        counts = {pool_name: 0 for pool_name in _POOL_NAMES}
         for pool_name, _ in self.list_bottles():
             counts[pool_name] += 1
         return counts
 
+    def count_available_for(
+        self,
+        *,
+        exclude_author_id: str | None = None,
+        exclude_ids: Collection[str] | None = None,
+    ) -> int:
+        """该用户此刻「还能捞到几个」(同步,无锁,与 get_counts 一致)。
+
+        判据与 pick_random_available 共用 _sea_candidates —— 「可捞数量」的唯一
+        真相源在这里,UI 层不要自己再算一遍(自己算必然和真捞的结果对不上)。
+        """
+        return len(self._sea_candidates(self._pool(), exclude_author_id, exclude_ids))
+
+    def count_dormant(self, user_id: str) -> int:
+        """该用户(author_id)沉在 dormant 池里的瓶子数量(同步,无锁)。"""
+        return sum(1 for b in self._pool().dormant if b.author_id == user_id)
+
     # ----- 回收(后台 task 调) -----
 
-    async def recycle_stale(self) -> int:
-        """回收认领超时的瓶子:claimed → available。
+    async def recycle_stale(self) -> RecycleResult:
+        """回收两件事:认领超时回海(claimed → available)+ 海里超期沉睡(available → dormant)。
 
-        海里没有过期概念(心愿不该因为没人捞就静默消失),所以只处理认领超时:
-        捡了别人的心愿却没完成,瓶子回海给新机会(保护许愿者)。
-
+        认领超时回海:捡了别人的心愿却没完成,瓶子回海给新机会(保护许愿者)。
         回海逻辑与 abandon() 共用 _return_to_sea():把当前 claimer_id 追加进
         previous_claimers(保留认领历史),清空 claimer_id / claimed_at /
         claim_expires_at / submitted_at。
 
+        海里超期沉睡:created_at + sea_lifetime_days 已过 → 挪进 dormant 池并写
+        dormant_at。沉睡的瓶子不可捞、别人看不见,只有许愿者能 revive_all 重新投放。
+        判定只看 created_at:本轮刚回海的瓶子如果发布已久,也会在同一趟里被沉下去 ——
+        瓶子不会丢(许愿者能一键激活),这比让它在海里多漂一个 loop 周期更确定。
+
         claimed 池里出现 claim_expires_at is None / claimer_id is None → 数据不一致,
         抛 BottleDataCorrupted(不静默跳过,否则这个瓶子会永远卡在 claimed 池子,
-        或者在 UI 上显示「认领: None」却继续流转)。
+        或者在 UI 上显示「认领: None」却继续流转)。校验在动数据之前完成,
+        抛异常时池子不会被改一半。
 
         Returns:
-            回海的瓶子数量(没有超时的瓶子时为 0,重复调用幂等)。
+            RecycleResult(reclaimed=回海数量, sunk=沉入 dormant 的数量)。两者都为 0 时
+            不写盘。重复调用幂等:沉下去的瓶子已经不在 available,回海的瓶子
+            claim_expires_at 已清空。
 
         Raises:
             BottleDataCorrupted: claimed 池子里有 claim_expires_at / claimer_id 为 None 的瓶子。
@@ -788,6 +857,7 @@ class BottleService:
             pool = self._pool()
             now = datetime.now(timezone.utc)
             reclaimed = 0
+            sunk = 0
 
             # 先整体校验,再动数据:避免中途抛异常留下改了一半的池子
             for b in pool.claimed:
@@ -804,10 +874,57 @@ class BottleService:
                     still_claimed.append(b)
             pool.claimed = still_claimed
 
-            if reclaimed:
+            # available 里超期 → 沉入 dormant
+            sea_lifetime = timedelta(days=self.config.sea_lifetime_days)
+            still_available: list[Bottle] = []
+            for b in pool.available:
+                if b.created_at + sea_lifetime < now:
+                    b.dormant_at = now
+                    pool.dormant.append(b)
+                    sunk += 1
+                else:
+                    still_available.append(b)
+            pool.available = still_available
+
+            if reclaimed or sunk:
                 await self.data_manager.save_data()
                 logger.info(
-                    "guild %s recycle: %d 个认领超时的瓶子回海",
-                    self.guild_id, reclaimed,
+                    "guild %s recycle: %d 个认领超时的瓶子回海,%d 个海里超期的瓶子沉入沉睡池",
+                    self.guild_id, reclaimed, sunk,
                 )
-            return reclaimed
+            return RecycleResult(reclaimed=reclaimed, sunk=sunk)
+
+    async def revive_all(self, *, author_id: str) -> int:
+        """把该许愿者的**所有** dormant 瓶子重新投放回海(dormant → available)。
+
+        为什么必须重写 created_at:recycle_stale 的沉睡判据就是
+        `created_at + sea_lifetime_days < now`,瓶子之所以躺在 dormant 池,正是因为
+        created_at 已经超期。不刷新它,瓶子刚回到 available 就会被下一轮 recycle_stale
+        立刻再沉下去,「一键重新投放」等于什么都没做。
+        重新投放 = 寿命从激活时刻重新算 —— 这是产品语义,不是 bug,不要"修"掉它。
+
+        全程在实例级 asyncio.Lock 内完成「读 → 校验 → 写」+ save_data()。
+        没有沉睡瓶子时返回 0,不抛异常、不写盘(避免每次点按钮都触发一次落盘)。
+
+        Returns:
+            激活的瓶子数量(该用户没有沉睡瓶子时为 0)。
+        """
+        async with self._lock:
+            pool = self._pool()
+            mine = [b for b in pool.dormant if b.author_id == author_id]
+            if not mine:
+                return 0
+
+            now = datetime.now(timezone.utc)
+            pool.dormant = [b for b in pool.dormant if b.author_id != author_id]
+            for b in mine:
+                b.dormant_at = None
+                b.created_at = now
+                pool.available.append(b)
+            await self.data_manager.save_data()
+
+        logger.info(
+            "guild %s 用户 %s 重新投放 %d 个沉睡瓶子回海",
+            self.guild_id, author_id, len(mine),
+        )
+        return len(mine)
