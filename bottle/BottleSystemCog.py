@@ -41,6 +41,7 @@ from shared.config.toml_command import (
 from shared.config.toml_manager import TomlConfigManager
 from utility.command_naming import prefixed_group
 from utility.feature_cog import FeatureCog
+from utility.permison import is_admin, is_admin_check
 
 from .bottle_config import BottleConfig, BottleConfigError
 from .panel import BottlePanelView, error_feedback, send_private_panel
@@ -219,12 +220,21 @@ class BottleSystemCog(FeatureCog):
 
     # ----- slash commands -----
 
-    # 一个组收敛所有入口:用户入口是「面板」,admin 运维命令是同组下的其他子命令。
-    # 组名走 prefixed_group(前缀轮子);组本身**不设** default_permissions —— 否则
-    # 普通用户连「面板」都看不到。admin 子命令各自补 default_permissions + checks。
+    # 两个组:用户入口「漂流瓶」下只有「面板」(人人可用),admin 运维命令在
+    # 「漂流瓶管理」。组名走 prefixed_group(前缀轮子)。
+    #
+    # 权限一律走 utility.permison 的 is_admin / is_admin_check —— 项目的标准是基于
+    # config 的 ADMIN_USER_IDS / ADMIN_ROLE_IDS / SUPER_ADMIN_USER_IDS,不是 Discord
+    # 权限位。之前用 has_permissions(manage_channels=True) 和手写
+    # guild_permissions.manage_channels,判据是另一套标准,结果在 ADMIN_USER_IDS 里
+    # 但没有该权限位的人(比如项目作者)被挡住。
+    #
+    # 两个组都**不设** default_permissions:那个字段基于 Discord 权限位,和 is_admin()
+    # 的判据不是一回事 —— 设了会让有 admin 身份但没该权限位的人在自动补全里根本
+    # 看不到命令。权限完全由 is_admin 在运行时把关。
     bottle_group = prefixed_group(
         "漂流瓶",
-        description="漂流瓶:你的心愿面板,以及管理操作",
+        description="漂流瓶:打开你的心愿面板",
         guild_ids=[gid for gid in config.GUILD_IDS],
     )
 
@@ -233,13 +243,12 @@ class BottleSystemCog(FeatureCog):
         description="打开你自己的漂流瓶面板(仅你可见);管理员可发布公开入口",
     )
     @app_commands.rename(public="公开")
-    @app_commands.describe(public="把公开入口面板发布到当前频道(需要管理频道权限)")
+    @app_commands.describe(public="把公开入口面板发布到当前频道(管理员)")
     async def cmd_panel(self, interaction: discord.Interaction, public: bool = False):
         """默认发 ephemeral 私人面板;public=True 时(admin)往当前频道发常驻入口面板。
 
-        发布公开面板是「面板」的一个选项而不是独立命令 —— 入口越少越好。admin 的
-        运维命令(手动过期 / toml 配置)仍各占一个子命令,因为它们需要的参数不同,
-        硬塞进同一个命令会变成一堆「选了某个操作才用得上」的可选参数。
+        「面板」本身人人可用,所以整体不能挂 @is_admin();公开分支用 is_admin_check()
+        做同一套判定 —— 标准与 admin 组一致,不会出现「这里认权限位、那里认身份组」。
         """
         gid = interaction.guild_id
         if gid is None:
@@ -252,8 +261,10 @@ class BottleSystemCog(FeatureCog):
             await send_private_panel(interaction, self, gid)
             return
 
-        if not interaction.user.guild_permissions.manage_channels:
-            await interaction.response.send_message("❌ 仅管理员可用。", ephemeral=True)
+        if not is_admin_check(interaction):
+            await interaction.response.send_message(
+                "❌ **权限不足**\n发布公开入口面板需要**管理员**权限。", ephemeral=True,
+            )
             return
         channel = interaction.channel
         if channel is None:
@@ -297,12 +308,18 @@ class BottleSystemCog(FeatureCog):
             return
         await interaction.edit_original_response(content="✅ 公开入口面板已发布到当前频道。")
 
-    @bottle_group.command(
+    bottle_admin_group = prefixed_group(
+        "漂流瓶管理",
+        description="漂流瓶运维:手动过期 / toml 配置",
+        guild_ids=[gid for gid in config.GUILD_IDS],
+    )
+
+    @bottle_admin_group.command(
         name="手动过期",
         description="把指定瓶子直接挪进过期池(管理员操作,不可撤销)",
     )
     @app_commands.describe(bottle_id="瓶子 ID(输入时会自动列出候选)")
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @is_admin()
     async def cmd_expire_bottle(self, interaction: discord.Interaction, bottle_id: str):
         gid = interaction.guild_id
         if gid is None:
@@ -368,7 +385,7 @@ class BottleSystemCog(FeatureCog):
                 return choices
         return choices
 
-    @bottle_group.command(
+    @bottle_admin_group.command(
         name="上传配置",
         description="上传修改后的 toml;本地有配置时必须把 SHA-256 粘到 hash_str 字段",
     )
@@ -376,7 +393,7 @@ class BottleSystemCog(FeatureCog):
         toml_file="修改后的 toml 文件",
         hash_str="SHA-256 校验值(前 12 字符);首次上传可省",
     )
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @is_admin()
     async def cmd_upload_config(
         self,
         interaction: discord.Interaction,
@@ -397,11 +414,11 @@ class BottleSystemCog(FeatureCog):
         if gid is not None:
             self._invalidate(gid)
 
-    @bottle_group.command(
+    @bottle_admin_group.command(
         name="下载配置",
         description="下载当前 toml + 教程 doc;当前 SHA-256 前 12 字符在 embed 里显示",
     )
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @is_admin()
     async def cmd_download_config(self, interaction: discord.Interaction):
         await handle_toml_download(
             interaction,
@@ -410,11 +427,11 @@ class BottleSystemCog(FeatureCog):
             permission_check=None,
         )
 
-    @bottle_group.command(
+    @bottle_admin_group.command(
         name="查看配置哈希",
         description="查看当前 toml 的 SHA-256(上传时用来防止覆盖别人版本)",
     )
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @is_admin()
     async def cmd_view_hash(self, interaction: discord.Interaction):
         await handle_toml_view_hash(
             interaction,
@@ -423,15 +440,6 @@ class BottleSystemCog(FeatureCog):
             permission_check=None,
         )
 
-    # admin 子命令:UI 层过滤(default_permissions,无权限的用户在自动补全里看不到)
-    # + 运行时拒绝(checks),双保险。
-    # ManagedGroup.command() 的签名不透传 default_permissions(只认 name / description /
-    # nsfw / auto_locale_strings / extras),所以装饰后手动赋值到 Command 实例 ——
-    # 已实测 Command 实例上可赋值,discord.py 同步命令时会读这个属性。
-    cmd_expire_bottle.default_permissions = discord.Permissions(manage_channels=True)
-    cmd_upload_config.default_permissions = discord.Permissions(manage_channels=True)
-    cmd_download_config.default_permissions = discord.Permissions(manage_channels=True)
-    cmd_view_hash.default_permissions = discord.Permissions(manage_channels=True)
 
 
 async def setup(bot: "TicketBot"):
