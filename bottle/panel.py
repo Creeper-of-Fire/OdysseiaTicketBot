@@ -33,6 +33,7 @@ import discord
 from discord import ui
 
 from utility.paginated_view import PaginatedView
+from utility.permison import is_admin_check
 
 from .bottle_config import MAX_DAYS, BottleConfigError
 from .models import Bottle
@@ -271,8 +272,13 @@ class BottlePanelView(ui.View):
         if interaction.guild_id is None:
             await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
             return
-        if not interaction.user.guild_permissions.manage_channels:
-            await interaction.response.send_message("❌ 仅管理员可用。", ephemeral=True)
+        # 判据与命令侧一致:走 utility.permison 的 is_admin_check(基于 config 的
+        # ADMIN_USER_IDS / ADMIN_ROLE_IDS / SUPER_ADMIN_USER_IDS),不用 Discord 权限位。
+        # 之前用 guild_permissions.manage_channels,有 admin 身份但没该权限位的人被挡住。
+        if not is_admin_check(interaction):
+            await interaction.response.send_message(
+                "❌ **权限不足**\n这个按钮需要**管理员**权限。", ephemeral=True,
+            )
             return
         # 刻意只写本地名:命令前缀会改,本地名不会(AGENTS.md 命令命名约定)。
         await interaction.response.send_message(
