@@ -451,7 +451,7 @@ class _ReviveDormantButton(ui.Button):
 
     def __init__(self, panel: "BottleEntryView", count: int):
         super().__init__(
-            label=f"💤 激活沉睡的瓶子({count})",
+            label=f"💤 激活沉睡的瓶子({count} 个)",
             style=discord.ButtonStyle.success,
             custom_id=_REVIVE_DORMANT_ID,
         )
