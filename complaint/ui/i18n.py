@@ -195,6 +195,8 @@ _TEXTS: dict[str, dict[Locale, str]] = {
             "• 📢 **召唤身份组**（仅管理员可用） — 邀请身份组加入本频道\n"
             "• 👤 **召唤用户**（管理员或处理组可用） — 邀请特定用户加入本频道\n"
             "• 🔀 **转接工单**（当前处理组成员或管理员可用） — 将工单转交给正确的投诉类型处理组\n"
+            "• ✉️ **私信处理结果**（仅管理员） — 预览并发送给投诉人\n"
+            "• 🕒 **定时关闭**（仅管理员） — 设置或取消自动归档和删除\n"
             "• 🗑️ **关闭频道**（仅管理员可用） — 如果处理完毕，可以归档并关闭本投诉频道"
         ),
         "en": (
@@ -202,6 +204,8 @@ _TEXTS: dict[str, dict[Locale, str]] = {
             "• 📢 **Add a Role** (administrators only) — Give a role access to this channel\n"
             "• 👤 **Add a User** (administrators or handling team) — Invite a specific user to this channel\n"
             "• 🔀 **Transfer Ticket** (handling team or administrators) — Move this ticket to the correct team\n"
+            "• ✉️ **Send Resolution** (administrators only) — Preview and DM the complainant\n"
+            "• 🕒 **Schedule Close** (administrators only) — Schedule or cancel archiving and deletion\n"
             "• 🗑️ **Close Channel** (administrators only) — Archive and close this ticket when resolved"
         ),
     },
@@ -209,6 +213,8 @@ _TEXTS: dict[str, dict[Locale, str]] = {
     "manage.summon_user": {"zh": "👤 召唤用户", "en": "👤 Add a User"},
     "manage.transfer": {"zh": "🔀 转接工单", "en": "🔀 Transfer Ticket"},
     "manage.close": {"zh": "🗑️ 关闭频道", "en": "🗑️ Close Channel"},
+    "manage.schedule": {"zh": "🕒 定时关闭", "en": "🕒 Schedule Close"},
+    "manage.resolution": {"zh": "✉️ 私信处理结果", "en": "✉️ Send Resolution"},
     "manage.admin_only": {"zh": "仅管理员可使用此功能。", "en": "Administrators only."},
     "manage.admin_or_handler": {
         "zh": "仅管理员或当前工单处理组可使用此功能。",
@@ -233,6 +239,71 @@ _TEXTS: dict[str, dict[Locale, str]] = {
     "manage.resent": {
         "zh": "✅ 管理面板已重新发送。",
         "en": "✅ Management panel re-sent.",
+    },
+
+    # ===== 定时关闭 =====
+    "schedule.title": {"zh": "定时归档并删除频道", "en": "Schedule archive and deletion"},
+    "schedule.delay": {"zh": "多久后关闭？", "en": "Close after"},
+    "schedule.hint": {
+        "zh": "至少 {minimum} 分钟。到时自动归档并删除频道，执行前可取消。",
+        "en": "Minimum {minimum} min. Archives and deletes this channel. Cancel before execution.",
+    },
+    "schedule.minutes": {"zh": "{count} 分钟后", "en": "After {count} min"},
+    "schedule.hours": {"zh": "{count} 小时后", "en": "After {count} h"},
+    "schedule.custom": {"zh": "自定义时长（分钟）", "en": "Custom delay (minutes)"},
+    "schedule.invalid": {
+        "zh": "请选择预设时长并留空自定义框，或选择自定义并填写至少 {minimum} 分钟的整数。",
+        "en": "Leave the custom field blank for presets, or choose custom and enter at least {minimum} whole minutes.",
+    },
+    "schedule.created": {
+        "zh": "🕒 本工单将于 <t:{due}:F>（<t:{due}:R>）归档并删除频道。管理员可在执行前再点「定时关闭」取消。",
+        "en": "🕒 This ticket will be archived and deleted <t:{due}:F> (<t:{due}:R>). Admins can click Schedule Close again to cancel beforehand.",
+    },
+    "schedule.pending": {
+        "zh": "已安排在 <t:{due}:F>（<t:{due}:R>）归档并删除。要改期，请先取消。",
+        "en": "Scheduled for <t:{due}:F> (<t:{due}:R>). Cancel first to reschedule.",
+    },
+    "schedule.cancel": {"zh": "取消定时关闭", "en": "Cancel scheduled close"},
+    "schedule.cancelled": {"zh": "已取消定时关闭，频道将保留。", "en": "Scheduled close cancelled. The ticket stays open."},
+    "schedule.stale": {"zh": "原定时已失效，请重新查看。", "en": "This schedule is no longer current. Check again."},
+    "schedule.busy": {"zh": "工单操作正在执行，请稍后再试。", "en": "A ticket action is in progress. Try again later."},
+    "schedule.cancel_first": {
+        "zh": "本工单已有关闭计划。请让管理员先点「定时关闭」取消计划，再继续操作。",
+        "en": "An administrator must cancel the scheduled close via Schedule Close before proceeding.",
+    },
+    "schedule.save_failed": {
+        "zh": "保存失败，原计划未变。请联系维护者检查存储并重试。",
+        "en": "Could not save changes. The previous schedule still applies. Check storage and retry.",
+    },
+    "schedule.notice_failed": {
+        "zh": "变更已保存，但未能在频道发布通知。",
+        "en": "Saved, but the channel announcement failed.",
+    },
+    "schedule.failed": {
+        "zh": "⚠️ 定时关闭未完成，已停止自动操作。请管理员检查频道消息、归档和机器人日志。",
+        "en": "⚠️ Scheduled close stopped. An administrator should check the messages, archive and bot logs.",
+    },
+
+    # ===== 处理结果私信 =====
+    "resolution.body": {"zh": "处理结果（仅私信给投诉人）", "en": "Resolution (DM to the complainant only)"},
+    "resolution.empty": {"zh": "处理结果不能为空。", "en": "Enter a resolution first."},
+    "resolution.title": {"zh": "工单已处理 · {ticket}", "en": "Ticket resolved · {ticket}"},
+    "resolution.preview": {
+        "zh": "仅你可见的预览。确认后，机器人将私信 <@{uid}>，不会关闭工单。",
+        "en": "Private preview. Confirm to DM <@{uid}> from the bot. This will not close the ticket.",
+    },
+    "resolution.send": {"zh": "确认发送", "en": "Send DM"},
+    "resolution.cancelled": {"zh": "已取消，未发送私信。", "en": "Cancelled. No DM sent."},
+    "resolution.expired": {"zh": "预览已失效或不属于你。", "en": "This preview has expired or belongs to another user."},
+    "resolution.sent": {"zh": "✅ 已向投诉人发送处理结果。", "en": "✅ Resolution sent to the complainant."},
+    "resolution.forbidden": {
+        "zh": "无法发送，投诉人可能关闭了私信。请在工单中联系对方。",
+        "en": "Unable to send. The complainant may have disabled DMs. Contact them in the ticket.",
+    },
+    "resolution.missing": {"zh": "找不到投诉人或私信频道。", "en": "Complainant or DM channel not found."},
+    "resolution.failed": {
+        "zh": "未能确认发送结果，请核实后再重试。",
+        "en": "Could not confirm delivery. Check before retrying.",
     },
 
     # ===== 归档 =====

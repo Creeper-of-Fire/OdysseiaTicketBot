@@ -238,6 +238,7 @@ async def build_archive(
     media_budget_bytes: int,
     single_image_max_bytes: int,
     archive_title: str,
+    require_history: bool = False,
 ) -> ArchiveBuildResult:
     """导出频道为 DCE 风格 HTML（优先单文件，超限则 ZIP）。
 
@@ -260,6 +261,19 @@ async def build_archive(
     messages: list[discord.Message] = []
     async for m in channel.history(limit=None, oldest_first=True):
         messages.append(m)
+
+    # 缺少历史权限时 Discord 可能返回空列表，缺少消息内容权限则可能只有空壳。
+    # 自动删除前宁可退回人工检查，也不能把只有模板的 HTML 当成有效记录。
+    if require_history:
+        if not messages:
+            raise RuntimeError("未读取到工单历史，已停止定时关闭")
+        for m in messages:
+            if (
+                not m.author.bot
+                and m.type in (discord.MessageType.default, discord.MessageType.reply)
+                and not (m.content or m.attachments or m.embeds or m.stickers or m.poll)
+            ):
+                raise RuntimeError("存在无法读取内容的用户消息，已停止定时关闭")
 
     # 收集每用户消息计数
     user_msg_counts: dict[int, int] = {}

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
 
 import config
 from shared.config.toml_command import (
@@ -19,11 +22,11 @@ from utility.command_naming import prefixed_group, prefixed_name
 from utility.feature_cog import FeatureCog
 from utility.helpers import try_get_member
 from utility.message import resolve_sendable, send_message
-from utility.permison import is_admin
+from utility.permison import is_admin, is_admin_user
 from .config.models import ComplaintConfig, ComplaintTypeConfig
 from .services.archive_guard import ArchivePermissionError
 from .services.archive_service import ComplaintArchiveService
-from .services.channel_meta import ComplaintChannelManager
+from .services.channel_meta import ComplaintChannelManager, ScheduledClose
 from .services.channel_service import create_complaint_channel, render_notify_message, ticket_display
 from .services.counter_service import TicketCounterService
 from .ui.embeds import (
@@ -54,6 +57,7 @@ class ComplaintCog(FeatureCog):
         self._pending_forms: dict[tuple[int, str], dict[str, str]] = {}
         self._counter_service = TicketCounterService()
         self.channel_manager = ComplaintChannelManager.get_instance()
+        self._closing_ticket = False
 
         # 配置管理：使用 shared/ 通用 toml_manager + handler
         self.manager = TomlConfigManager(
@@ -69,6 +73,86 @@ class ComplaintCog(FeatureCog):
             bot.add_view(DeleteChannelView(self, locale))
             bot.add_view(ManagePanelView(self, locale))
         self.logger.info("投诉系统 Cog 已加载")
+
+    async def cog_load(self):
+        self.check_scheduled_closes.start()
+
+    async def cog_unload(self):
+        # 让正在写盘或归档的工单走完，避免重载后两个循环同时操作频道。
+        loop = self.check_scheduled_closes
+        if self._closing_ticket:
+            loop.stop()
+        else:
+            loop.cancel()
+        task = loop.get_task()
+        if task and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    @tasks.loop(seconds=15)
+    async def check_scheduled_closes(self):
+        if not self.bot.is_ready():
+            return
+        now = time.time()
+        due = [
+            (gid, cid, meta.scheduled_close)
+            for gid, data in self.channel_manager.data.items()
+            for cid, meta in data.channels.items()
+            if meta.scheduled_close and meta.scheduled_close.due_at <= now
+        ]
+        for guild_id, channel_id, plan in due:
+            self._closing_ticket = True
+            try:
+                await self._run_scheduled_close(int(guild_id), int(channel_id), plan)
+            except Exception:
+                self.logger.exception("定时关闭任务失败 (guild=%s channel=%s)", guild_id, channel_id)
+            finally:
+                self._closing_ticket = False
+
+    async def _run_scheduled_close(
+        self, guild_id: int, channel_id: int, plan: ScheduledClose,
+    ) -> None:
+        guild = self.bot.get_guild(guild_id)
+        manager = self.channel_manager
+        lock = manager.ticket_lock(channel_id)
+        if not guild or guild.unavailable or lock.locked():
+            return
+        async with lock:
+            meta = manager.get_channel_meta(guild_id, channel_id)
+            if not meta or meta.scheduled_close is not plan or plan.due_at > time.time():
+                return
+            # 在任何外部操作前持久化消费任务。失败或执行中断后不重复归档、删除。
+            await manager.set_schedule(meta, None)
+            channel = None
+            try:
+                channel = await guild.fetch_channel(channel_id)
+                if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild_id:
+                    raise RuntimeError("工单频道不匹配")
+                operator = await guild.fetch_member(plan.operator_id)
+                if not is_admin_user(operator):
+                    raise RuntimeError("设置定时的管理员已无权限")
+                latest = await anext(channel.history(limit=1), None)
+                if not latest:
+                    raise RuntimeError("无法读取工单历史")
+                await self._get_archive_service(guild_id).archive_ticket(
+                    channel, meta, operator, meta.locale, scheduled=True,
+                )
+                # 生成带附件的归档可能耗时较长，防止这期间的跟进消息丢失。
+                current = await anext(channel.history(limit=1), None)
+                if not current or current.id != latest.id:
+                    raise RuntimeError("归档期间工单消息发生变化")
+                await self.delete_ticket(channel, reason=f"投诉工单定时关闭（管理员 {operator.id}）")
+            except Exception:
+                self.logger.exception("定时关闭已停止 (guild=%s channel=%s)", guild_id, channel_id)
+                if isinstance(channel, discord.TextChannel) and channel.guild.id == guild_id:
+                    await channel.send(t(meta.locale, "schedule.failed"))
+
+    async def delete_ticket(self, channel: discord.TextChannel, *, reason: str) -> None:
+        await channel.delete(reason=reason)
+        self.channel_manager.remove_channel(channel.guild.id, channel.id)
+        await self.channel_manager.force_save()
 
     def get_config(self, guild_id: int) -> ComplaintConfig:
         """按 guild_id 获取配置（延迟加载 + 缓存）。"""

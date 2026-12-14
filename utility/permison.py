@@ -18,18 +18,22 @@ def is_super_admin_check(interaction: discord.Interaction) -> bool:
 
 def is_admin_check(interaction: discord.Interaction) -> bool:
     """检查用户是否为管理员或超级管理员。"""
+    return is_admin_user(interaction.user)
+
+
+def is_admin_user(user: discord.User | discord.Member) -> bool:
+    """交互和后台定时任务使用相同的管理员判定。"""
     # 1. 超级管理员自动拥有所有管理员权限
-    if is_super_admin_check(interaction):
+    if user.id in SUPER_ADMIN_USER_IDS:
         return True
 
     # 2. 检查用户是否在指定的管理员用户ID列表中
-    if interaction.user.id in ADMIN_USER_IDS:
+    if user.id in ADMIN_USER_IDS:
         return True
 
     # 3. 检查用户是否拥有任何一个指定的管理员角色
-    # interaction.user 是一个 Member 对象，有 roles 属性
-    if isinstance(interaction.user, discord.Member):
-        user_role_ids = {role.id for role in interaction.user.roles}
+    if isinstance(user, discord.Member):
+        user_role_ids = {role.id for role in user.roles}
         # 检查两个集合是否有交集
         if not user_role_ids.isdisjoint(ADMIN_ROLE_IDS):
             return True
