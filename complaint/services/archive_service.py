@@ -11,12 +11,13 @@ import discord
 
 from .archive_export import build_archive
 from .archive_guard import ARCHIVE_PERMISSIONS, ensure_permissions
-from .channel_service import ticket_display
+from .channel_service import parse_ticket_from_name, ticket_display
 from utility.command_naming import prefixed_name
 from utility.message import resolve_sendable, send_message
 
 if TYPE_CHECKING:
     from complaint.config.models import ComplaintConfig
+    from .channel_meta import ComplaintChannelMeta
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,30 @@ class ComplaintArchiveService:
     def __init__(self, config: ComplaintConfig):
         self._config = config
         self._semaphore = asyncio.Semaphore(config.global_.archive_concurrent_limit)
+
+    async def archive_ticket(
+        self,
+        channel: discord.TextChannel,
+        meta: ComplaintChannelMeta | None,
+        operator: discord.Member | discord.User,
+        locale: str,
+        *,
+        scheduled: bool = False,
+    ) -> str:
+        """手动和定时归档共用类型路由、工单编号和归档人。"""
+        tmpl = self._config.templates
+        kind = self._config.get_complaint_type(meta.type_id) if meta else None
+        return await self.generate_and_send_archive(
+            channel,
+            type_id=meta.type_id if meta else None,
+            type_label=kind.localized_label(locale) if kind else tmpl.localized_unknown_type_label(locale),
+            type_emoji=kind.emoji if kind else tmpl.fallback_emoji,
+            complainant_id=meta.complainant_id if meta else 0,
+            form_data=meta.form_data if meta else {},
+            ticket_number=parse_ticket_from_name(channel.name),
+            operator=operator,
+            scheduled=scheduled,
+        )
 
     async def generate_and_send_archive(
         self,
@@ -39,6 +64,7 @@ class ComplaintArchiveService:
         form_data: dict[str, str],
         ticket_number: int | None = None,
         operator: discord.Member | discord.User | None = None,
+        scheduled: bool = False,
     ) -> str:
         """归档频道并发送到归档频道（不删除原频道）。
 
@@ -61,6 +87,10 @@ class ComplaintArchiveService:
         )
         if archive_channel is None:
             raise RuntimeError("归档频道不可用")
+        if scheduled and (
+            archive_channel.id == channel.id or getattr(archive_channel, "parent_id", None) == channel.id
+        ):
+            raise RuntimeError("不能将归档保存在即将删除的频道或其子区中")
 
         # 权限预检：归档文件要发消息 + 传附件，缺任一项都会 403。
         ensure_permissions(archive_channel, ARCHIVE_PERMISSIONS)
@@ -84,6 +114,7 @@ class ComplaintArchiveService:
                     guild_filesize_limit=int(guild.filesize_limit),
                     media_budget_bytes=self._media_budget_bytes(),
                     single_image_max_bytes=self._single_image_max_bytes(),
+                    require_history=scheduled,
                     archive_title=f"投诉归档 - {type_label}" + (f" ({ticket_display(ticket_number)})" if ticket_number else ""),
                 )
 

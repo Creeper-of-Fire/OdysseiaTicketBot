@@ -21,6 +21,8 @@ The Complaint Center lets you report a problem or share feedback with the commun
 - The handling team is notified.
 - You can talk with the team directly in that channel, upload evidence, and answer follow-up questions.
 - When the issue is resolved, an administrator can archive the ticket and optionally delete the channel.
+- An administrator can send you a resolution by DM through the bot. Your ticket stays open until it is closed separately.
+- If an administrator schedules a closure, the bot posts the time in your ticket. Contact the team before that time if you need more time. Administrators can cancel the scheduled closure before it starts.
 
 ## Privacy
 

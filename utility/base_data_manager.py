@@ -134,7 +134,7 @@ class AsyncJsonDataManager(Generic[T]):
             # 原生 JSON 序列化
             return json.dumps(self.data, indent=4, ensure_ascii=False)
 
-    def _write_to_file_sync(self, content: str):
+    def _write_to_file_sync(self, content: str, *, raise_on_error: bool = False):
         """同步写入逻辑（在线程池中执行）。只负责写磁盘。"""
         temp_file = f"{self.file_path}.tmp"
         try:
@@ -150,6 +150,8 @@ class AsyncJsonDataManager(Generic[T]):
                     os.remove(temp_file)
             except Exception as cleanup_error:
                 self.logger.error(f"[DataManager] 清理临时文件失败 {temp_file}: {cleanup_error}")
+            if raise_on_error:
+                raise
 
     async def _write_to_file(self, content: str):
         """异步写入逻辑。"""

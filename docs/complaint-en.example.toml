@@ -13,6 +13,7 @@ archive_channel_id = 0   # TODO: archive channel ID
 
 [global]
 archive_concurrent_limit = 2
+scheduled_close_min_minutes = 30  # Minimum delay before automatic archive and deletion
 media_budget_mb = 32
 single_image_max_mb = 0
 
