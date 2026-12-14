@@ -20,11 +20,26 @@ can_* 决定;「状态怎么措辞」是纯展示语义,归 UI。
 - 业务错误(BottleError 子类)→ 直接把 service 给的业务文案回给用户;
 - 非预期异常 → logger.exception 记完整堆栈,用户只看到「内部错误 + 错误标识」,
   绝不回显 str(e)(会泄露 toml 路径之类的内部细节)。
+
+公开面板(BottlePanelView)是所有用户共享的消息:它的按钮只能发新的 ephemeral
+消息 / modal,绝不能 edit_message / edit_original_response —— 那会把公共面板改成
+某个人的私人内容。私人面板(BottleEntryView 起)才走 _take_over 接管当前消息,
+两条路径不要混。
+
+DM 里的「↩️ 回复」按钮用 ui.DynamicItem:注册的是正则模板而不是视图实例,所以
+bot 重启后历史私信里的按钮仍然可用,也不会每发一条 DM 就在 ViewStore 里堆一个
+视图实例。模板在 BottlePanelView 构造时注册一次(cog_load 唯一会构造它的地方),
+不需要动 cog。
+
+DM 上下文(interaction.guild_id is None)一律不传 ephemeral:discord.py 2.7.1 的
+InteractionResponse.defer / send_message 只把 ephemeral 翻成 flags=64 原样发给
+Discord,自己不做 DM 特判;DM 里本来就只有两个人,ephemeral 没有任何语义。
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
@@ -64,6 +79,31 @@ _DONE_TEXT = {
     "withdraw": "✅ 已撤回,瓶子不再接受认领。",
     "abandon": "✅ 已放弃,瓶子回到海里。",
 }
+
+# 公开面板(persistent view)的按钮 custom_id。persistent view 注册在 ViewStore 的
+# None 索引下,custom_id 必须全局唯一,不能和私人面板(BottleEntryView)的撞。
+_PUBLIC_PUBLISH_ID = "bottle:public_publish"
+_PUBLIC_DRAW_ID = "bottle:public_draw"
+
+# DM 回复按钮的 custom_id 模板。bottle_id 是 uuid4 的 36 字符形式,guild_id /
+# peer_id 是 snowflake(最长 20 位),最坏长度 15+20+1+36+1+20 = 93 < 100
+# (Discord custom_id 上限)。ViewStore.dispatch_dynamic_items 用 pattern.fullmatch
+# 匹配整串,所以模板不会误吃 bottle:open_panel / act:complete 之类的其它 id。
+_DM_REPLY_TEMPLATE = (
+    r"bottle:dm_reply:(?P<guild_id>\d{1,20}):"
+    r"(?P<bottle_id>[0-9a-fA-F-]{36}):(?P<peer_id>\d{1,20})"
+)
+
+# 终结态视图里「返回主界面」按钮的 custom_id。这些视图都是 ephemeral 非 persistent
+# 的,custom_id 只需在同一条消息的组件里唯一。
+_BACK_TO_ENTRY_ID = "bottle:back_to_entry"
+
+# 私人面板「一键激活沉睡瓶子」按钮的 custom_id。
+_REVIVE_DORMANT_ID = "bottle:revive_dormant"
+
+# DM 回复按钮点击时按名字取 cog(interaction.client 是 bot,get_cog 来自
+# commands.Bot)。用 get_cog 而不是模块级引用:cog 被 reload 后拿到的仍是当前实例。
+_COG_NAME = "BottleSystemCog"
 
 
 # ============= 工具函数 =============
@@ -159,17 +199,28 @@ async def _take_over(
 
 
 async def _send_dm(
-    interaction: discord.Interaction, target_user_id: str, text: str
+    interaction: discord.Interaction,
+    target_user_id: str,
+    text: str,
+    *,
+    view: ui.View | None = None,
 ) -> bool:
     """给目标用户发 DM;成功返回 True,任何失败都返回 False(绝不抛)。
 
     通知失败不能影响已经成功的业务操作,也不能当内部错误处理 —— 用户只需要
     知道「已记录但没通知上」。discord.Forbidden / discord.NotFound 都是
     discord.HTTPException 子类,「对方关私信」「对方退服」都走同一条降级路径。
+
+    view 用来挂 DM 里的常驻回复按钮。view 为 None 时刻意不传这个参数,而不是传
+    None —— Messageable.send 的 view 默认值是 MISSING,传 None 会把空组件塞进
+    消息 payload。
     """
     try:
         target = await interaction.client.fetch_user(int(target_user_id))
-        await target.send(text)
+        if view is None:
+            await target.send(text)
+        else:
+            await target.send(text, view=view)
     except (ValueError, discord.HTTPException) as e:
         logger.info(
             "漂流瓶 DM 发送失败 target=%s (%s: %s)",
@@ -180,6 +231,28 @@ async def _send_dm(
         logger.exception("漂流瓶 DM 发送时出现非预期异常 target=%s", target_user_id)
         return False
     return True
+
+
+def _ephemeral_kwargs(interaction: discord.Interaction) -> dict[str, bool]:
+    """给 send_message / followup.send 用的 ephemeral 参数。
+
+    DM 上下文(interaction.guild_id is None)不传 ephemeral:discord.py 2.7.1 不做
+    DM 特判,ephemeral 只会翻成 flags=64 原样发给 Discord,而 DM 里本来就只有两个
+    人,这个标志没有任何语义(见模块 docstring)。
+    """
+    return {} if interaction.guild_id is None else {"ephemeral": True}
+
+
+def _dm_reply_view(guild_id: int, bottle_id: str, peer_id: int) -> ui.View:
+    """DM 里的常驻回复按钮视图。
+
+    timeout=None + 纯 DynamicItem:ViewStore.add_view 遇到纯动态视图时既不写
+    _views 也不写 _synced_message_views,所以每条 DM 都不会在内存里留一个视图实例;
+    按钮的派发完全靠 bot.add_dynamic_items 注册的正则模板。
+    """
+    view = ui.View(timeout=None)
+    view.add_item(BottleDMReplyButton(guild_id, bottle_id, peer_id))
+    return view
 
 
 def _dm_text(action: str, bottle: Bottle, actor: discord.abc.User) -> str:
@@ -204,6 +277,10 @@ def _released_status(bottle: Bottle, pool: str) -> tuple[str, str]:
         return "🤝 认领中", f"被 {who} 认领 · {_rel_dt(bottle.claimed_at)}"
     if pool == "completed":
         return "✅ 已完成", "已完成"
+    if pool == "dormant":
+        # 必须显式分支:落到下面的 withdrawn_at 判断会显示「🗑️ 已过期 / 管理员已过期」,
+        # 那是撒谎 —— 瓶子没被管理员动过,只是在海里超期了。
+        return "💤 沉睡", f"海里超期沉睡了 · {_rel_dt(bottle.dormant_at)}"
     if bottle.withdrawn_at is not None:
         return "🗑️ 已撤回", "你已撤回"
     return "🗑️ 已过期", "管理员已过期"
@@ -212,7 +289,7 @@ def _released_status(bottle: Bottle, pool: str) -> tuple[str, str]:
 def _claimed_status(bottle: Bottle, pool: str, user_id: str) -> tuple[str, str]:
     """认领者视角的 (短标签, 详情文案)。纯展示语义,权限判定一律走 can_*。
 
-    「曾认领」只在瓶子尘埃落定后出现(completed / expired 池),措辞刻意不猜
+    「曾认领」只在瓶子尘埃落定后出现(completed / dormant / expired 池),措辞刻意不猜
     「超时回海」还是「你放弃了」—— 契约里没有字段记录原因,猜就是编造真相。
     """
     if pool == "claimed":
@@ -224,8 +301,14 @@ def _claimed_status(bottle: Bottle, pool: str, user_id: str) -> tuple[str, str]:
     return "🕓 曾认领", "已经不在你手上了"
 
 
-def _draw_embed(bottle: Bottle, counts: dict[str, int]) -> discord.Embed:
-    """打捞结果 embed(首次打捞与「再捞一个」共用)。"""
+def _draw_embed(bottle: Bottle, drawable: int) -> discord.Embed:
+    """打捞结果 embed(首次打捞与「再捞一个」共用)。
+
+    drawable 是「你还能捞到几个」,即 service.count_available_for() 的结论 ——
+    不是全池 available 计数。后者含自己的瓶子、也含本轮已经看过的,数出来的数字
+    用户实际捞不到,等于撒谎。口径的唯一真相源在 service,调用方自己算好传进来,
+    UI 不碰池子。
+    """
     embed = discord.Embed(
         title=f"🎣 捡到一个瓶子: {bottle.title}",
         description=bottle.content,
@@ -235,9 +318,184 @@ def _draw_embed(bottle: Bottle, counts: dict[str, int]) -> discord.Embed:
     embed.add_field(
         name="认领时限", value=f"{bottle.claim_deadline_days} 天", inline=True,
     )
-    embed.add_field(name="海里库存", value=f"还有 {counts['available']} 个瓶子", inline=True)
+    embed.add_field(
+        name="还能捞到", value=f"海里还有 {drawable} 个别人的瓶子", inline=True,
+    )
     embed.set_footer(text=f"ID: {bottle.id}")
     return embed
+
+
+# ============= 可复用按钮 =============
+
+class BottleDMReplyButton(ui.DynamicItem[ui.Button], template=_DM_REPLY_TEMPLATE):
+    """漂流瓶私信里的常驻「↩️ 回复」按钮。
+
+    custom_id 自带 guild_id / bottle_id / peer_id,点击时 discord.py 用模板
+    fullmatch 命中 → View.from_message 重建视图 → from_custom_id → callback。
+    所以 bot 重启后历史私信里的按钮照样能用,也不需要为每条 DM 注册视图实例。
+
+    from_custom_id 刻意只做字符串解析:它抛异常会被 discord.py 的
+    _log.exception 静默吞掉,用户只看到 "This interaction failed",没法 fail-loud。
+    业务校验一律放 callback。
+
+    3 秒响应限制覆盖 from_custom_id + interaction_check + callback 全程,所以
+    callback 里只做同步校验(本地读盘 + 内存查找),不发任何网络请求,校验通过
+    立刻 send_modal。
+    """
+
+    def __init__(self, guild_id: int, bottle_id: str, peer_id: int):
+        super().__init__(
+            ui.Button(
+                label="↩️ 回复",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"bottle:dm_reply:{guild_id}:{bottle_id}:{peer_id}",
+            )
+        )
+        self.guild_id = guild_id
+        self.bottle_id = bottle_id
+        self.peer_id = peer_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: ui.Item,
+        match: re.Match[str],
+    ) -> "BottleDMReplyButton":
+        """只解析 custom_id 里的三个字段,不做任何业务校验(理由见类 docstring)。"""
+        return cls(int(match["guild_id"]), match["bottle_id"], int(match["peer_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        # 下面每一档校验都要给用户看得懂的提示:callback 抛异常同样会被 discord.py
+        # 的 _log.exception 吞掉,静默返回就等于用户只看到 "This interaction failed"。
+        if self.peer_id == interaction.user.id:
+            await interaction.response.send_message(
+                "❌ 不能给自己发私信。", **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        cog = interaction.client.get_cog(_COG_NAME)  # type: ignore[attr-defined]
+        if cog is None:
+            logger.warning("漂流瓶 DM 回复按钮点击时找不到 cog %s", _COG_NAME)
+            await interaction.response.send_message(
+                "❌ 漂流瓶功能当前不可用,请稍后再试。", **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        try:
+            svc = cog.service_for(self.guild_id)
+        except BottleConfigError:
+            await interaction.response.send_message(
+                "❌ 该服务器的漂流瓶配置已不可用,请到服务器里打开漂流瓶面板。",
+                **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        if svc.find_bottle(self.bottle_id) is None:
+            await interaction.response.send_message(
+                "❌ 这个瓶子已经不在了,这个回复按钮失效了。",
+                **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        await interaction.response.send_modal(
+            MessageModal(
+                target_user_id=str(self.peer_id),
+                guild_id=self.guild_id,
+                bottle_id=self.bottle_id,
+            )
+        )
+
+
+class _BackToEntryButton(ui.Button):
+    """终结态视图里的「◀ 返回主界面」。
+
+    刻意用 Button 子类覆盖 callback 而不是 add_view:这些视图是 ephemeral 的非
+    persistent 视图,靠 send_message / edit_message 时的 store_view 注册到
+    message_id 索引。已确认 discord.py 2.7.1 的 View._scheduled_task 直接
+    await item.callback(interaction),且 Item.callback 明确标注可被子类覆盖。
+    """
+
+    def __init__(self, cog: "BottleSystemCog", guild_id: int, user_id: str):
+        super().__init__(
+            label="◀ 返回主界面",
+            style=discord.ButtonStyle.secondary,
+            custom_id=_BACK_TO_ENTRY_ID,
+        )
+        self._cog = cog
+        self._guild_id = guild_id
+        self._user_id = user_id
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        # 视图切换铁律:新视图接管消息前必须先 stop() 旧视图;stop() 不可逆,
+        # 所以每次都新建 BottleEntryView,不复用实例。
+        view = self.view
+        if view is not None:
+            view.stop()
+        panel = BottleEntryView(self._cog, self._guild_id, self._user_id)
+        try:
+            await panel.show(interaction)
+        except Exception as e:
+            await _report(
+                interaction,
+                error_feedback(e, f"返回漂流瓶主界面失败 guild={self._guild_id}"),
+            )
+
+
+class _ReviveDormantButton(ui.Button):
+    """私人面板里的「💤 激活沉睡的瓶子(N)」。
+
+    只有 count_dormant > 0 时才被 add_item,所以用动态 add_item 而不是 @ui.button
+    装饰器 —— 装饰器是类属性,构造期就固定了,做不到「按数据决定有没有这个按钮」。
+    """
+
+    def __init__(self, panel: "BottleEntryView", count: int):
+        super().__init__(
+            label=f"💤 激活沉睡的瓶子({count})",
+            style=discord.ButtonStyle.success,
+            custom_id=_REVIVE_DORMANT_ID,
+        )
+        self._panel = panel
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        panel = self._panel
+        await interaction.response.defer()
+        try:
+            revived = await panel.cog.service_for(panel.guild_id).revive_all(
+                author_id=panel.user_id,
+            )
+        except Exception as e:
+            await _report(
+                interaction,
+                error_feedback(e, f"激活沉睡瓶子失败 guild={panel.guild_id}"),
+            )
+            return
+
+        # 面板本身没有换视图(还是同一个实例),所以不需要 stop();_rebuild 会先摘掉
+        # 旧的激活按钮再按新数量重装,不会堆出重复按钮。
+        try:
+            await panel.show(interaction)
+        except Exception as e:
+            await _report(
+                interaction,
+                error_feedback(e, f"激活沉睡瓶子后刷新面板失败 guild={panel.guild_id}"),
+            )
+            return
+        await _report(interaction, f"✅ 已把 {revived} 个沉睡的瓶子重新扔回海里。")
+
+
+def _add_back_button(
+    view: ui.View, cog: "BottleSystemCog", guild_id: int, user_id: str
+) -> None:
+    """给终结态视图补一个仍然可用的「◀ 返回主界面」。
+
+    必须在 _disable() 置灰之后调用 —— _disable() 遍历的是当前 children,先加就会
+    被一起置灰。幂等:同一个视图里已经有一个就不再加(redraw 之后又终结的路径会
+    走到两次)。
+    """
+    if any(isinstance(c, _BackToEntryButton) for c in view.children):
+        return
+    view.add_item(_BackToEntryButton(cog, guild_id, user_id))
 
 
 # ============= 常驻 Panel View =============
@@ -245,14 +503,26 @@ def _draw_embed(bottle: Bottle, counts: dict[str, int]) -> discord.Embed:
 class BottlePanelView(ui.View):
     """常驻 panel 视图(timeout=None)。
 
-    2 个按钮:
+    4 个按钮:
     - 🌊 我的漂流瓶:所有用户入口,点开一条 ephemeral 私人面板
+    - 📮 扔一个:直接弹发布 modal
+    - 🎣 捞一个:直接捞一个瓶子,结果发成新的 ephemeral 消息
     - ⚙️ 配置:给 admin 的 toml 命令提示
+
+    公开面板是所有人共享的消息,「扔一个 / 捞一个」只能发新的 ephemeral 消息或
+    modal,绝不能 edit_message / edit_original_response(见模块 docstring)。
     """
 
     def __init__(self, cog: "BottleSystemCog"):
         super().__init__(timeout=None)
         self.cog = cog
+        # DM 回复按钮的 DynamicItem 模板只需要注册一次,而 cog_load 里唯一会构造
+        # 本视图的地方就在这,所以注册搭在构造上,不需要动 cog。
+        # 注册失败只让历史 DM 里的回复按钮失效,不能连累整个漂流瓶 cog 起不来。
+        try:
+            cog.bot.add_dynamic_items(BottleDMReplyButton)
+        except Exception:
+            logger.exception("漂流瓶 DM 回复按钮模板注册失败,历史私信里的回复按钮将失效")
 
     @ui.button(
         label="🌊 我的漂流瓶",
@@ -261,6 +531,71 @@ class BottlePanelView(ui.View):
     )
     async def open_panel_button(self, interaction: discord.Interaction, _: ui.Button):
         await send_private_panel(interaction, self.cog, interaction.guild_id)
+
+    @ui.button(
+        label="📮 扔一个",
+        style=discord.ButtonStyle.success,
+        custom_id=_PUBLIC_PUBLISH_ID,
+    )
+    async def public_publish_button(self, interaction: discord.Interaction, _: ui.Button):
+        """公开面板的「扔一个」:弹 modal,不碰公共面板消息本身。"""
+        if interaction.guild_id is None:
+            await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
+            return
+        try:
+            modal = PublishModal(self.cog, interaction.guild_id)
+        except BottleConfigError:
+            await interaction.response.send_message(
+                "❌ 本服务器漂流瓶未配置或配置非法,"
+                "请管理员在「漂流瓶管理」命令组下运行「上传配置」。",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(modal)
+
+    @ui.button(
+        label="🎣 捞一个",
+        style=discord.ButtonStyle.primary,
+        custom_id=_PUBLIC_DRAW_ID,
+    )
+    async def public_draw_button(self, interaction: discord.Interaction, _: ui.Button):
+        """公开面板的「捞一个」:结果只能发新的 ephemeral 消息。
+
+        硬约束:绝不能 edit_message / edit_original_response —— 公开面板是所有人
+        共享的消息,改它等于把公共面板换成某个人的私人内容。所以这里 defer 之后
+        一律走 followup.send,和 BottleEntryView.draw_button 的 _take_over 路径
+        刻意不混。
+        """
+        if interaction.guild_id is None:
+            await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
+            return
+        guild_id = interaction.guild_id
+        user_id = str(interaction.user.id)
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            svc = self.cog.service_for(guild_id)
+            bottle = await svc.pick_random_available(exclude_author_id=user_id)
+            # 刚捞到的这个瓶子已经在用户手上了,不能算进「还能捞到几个」,
+            # 否则数字虚高 1。
+            drawable = svc.count_available_for(
+                exclude_author_id=user_id, exclude_ids={bottle.id} if bottle else None,
+            )
+        except Exception as e:
+            await interaction.followup.send(
+                error_feedback(e, f"公开面板打捞失败 guild={guild_id}"), ephemeral=True,
+            )
+            return
+
+        if bottle is None:
+            await interaction.followup.send("🌊 海里目前没有瓶子。", ephemeral=True)
+            return
+
+        view = DrawBottleView(self.cog, guild_id, bottle.id)
+        # 存 message 引用:DrawBottleView.on_timeout 要靠它把按钮置灰
+        view.message = await interaction.followup.send(
+            embed=_draw_embed(bottle, drawable), view=view, ephemeral=True,
+        )
 
     @ui.button(
         label="⚙️ 配置",
@@ -350,6 +685,7 @@ class BottleEntryView(ui.View):
         self.user_id = user_id
         self.embed: Optional[discord.Embed] = None
         self.message: Optional[discord.Message] = None
+        self._revive_button: Optional[_ReviveDormantButton] = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """补齐 user_id / message 引用(cog 只传 (cog, guild_id) 时用得到)。"""
@@ -359,9 +695,24 @@ class BottleEntryView(ui.View):
             self.message = interaction.message
         return True
 
+    def _set_revive_button(self, dormant: int) -> None:
+        """按 dormant 数量装卸「激活沉睡瓶子」按钮。
+
+        先 remove 再 add:_rebuild 每次进出面板都会重跑,直接 add 会堆出重复按钮。
+        数量为 0 时按钮干脆不存在 —— 没法激活的东西不给入口。
+        """
+        if self._revive_button is not None:
+            self.remove_item(self._revive_button)
+            self._revive_button = None
+        if dormant <= 0:
+            return
+        self._revive_button = _ReviveDormantButton(self, dormant)
+        self.add_item(self._revive_button)
+
     async def _rebuild(self) -> None:
-        """重新统计「我发的 / 我捞的」数量(每次进出面板都刷新)。"""
+        """重新统计「我发的 / 我捞的」数量 + 沉睡瓶子数量(每次进出面板都刷新)。"""
         if self.user_id is None:
+            self._set_revive_button(0)
             self.embed = discord.Embed(
                 title="🌊 我的漂流瓶",
                 description="点下面的按钮开始。",
@@ -373,6 +724,7 @@ class BottleEntryView(ui.View):
         claimed = await svc.get_my_claimed(self.user_id)
         n = sum(len(v) for v in released.values())
         m = sum(len(v) for v in claimed.values())
+        self._set_revive_button(svc.count_dormant(self.user_id))
         self.embed = discord.Embed(
             title="🌊 我的漂流瓶",
             description=f"我发的 {n} 个 · 我捞的 {m} 个",
@@ -410,7 +762,11 @@ class BottleEntryView(ui.View):
         try:
             svc = self.cog.service_for(self.guild_id)
             bottle = await svc.pick_random_available(exclude_author_id=self.user_id)
-            counts = svc.get_counts()
+            # 刚捞到的这个瓶子已经在用户手上了,不能算进「还能捞到几个」,
+            # 否则数字虚高 1。
+            drawable = svc.count_available_for(
+                exclude_author_id=self.user_id, exclude_ids={bottle.id} if bottle else None,
+            )
         except Exception as e:
             await _report(
                 interaction, error_feedback(e, f"打捞失败 guild={self.guild_id}"),
@@ -423,7 +779,7 @@ class BottleEntryView(ui.View):
 
         self.stop()
         view = DrawBottleView(self.cog, self.guild_id, bottle.id)
-        await _take_over(interaction, view, [_draw_embed(bottle, counts)])
+        await _take_over(interaction, view, [_draw_embed(bottle, drawable)])
 
     @ui.button(label="📤 我发的", style=discord.ButtonStyle.secondary, custom_id="bottle:private_released")
     async def released_button(self, interaction: discord.Interaction, _: ui.Button):
@@ -463,7 +819,7 @@ class BottleListView(PaginatedView):
     - scope:todo(需要我行动) / done(已结束,二级)
 
     两个视角刻意不混在一个列表里:角色不同,状态措辞和可用操作都不同。
-    「我捞的」只来自 get_my_claimed 的 claimed / completed / expired 三个池,
+    「我捞的」只来自 get_my_claimed 的 claimed / completed / dormant / expired 四个池,
     天然不含 available;claimed 池里 claimer_id 不是我的(我超时回海后被别人
     认领)也过滤掉 —— 那已经不属于我了。
     """
@@ -502,7 +858,9 @@ class BottleListView(PaginatedView):
         else:
             groups = await svc.get_my_claimed(self.user_id)
             todo_pools = ("claimed",)
-        done_pools = ("completed", "expired")
+        # dormant 归「已结束」:沉睡的瓶子不需要逐个行动(主界面有一键激活),
+        # 放在待办里会挤掉真正要处理的东西。
+        done_pools = ("completed", "dormant", "expired")
 
         self._done_count = sum(len(groups.get(k, [])) for k in done_pools)
 
@@ -849,6 +1207,8 @@ class BottleDetailView(ui.View):
             # service 层不发 DM,通知全部在 panel 层做;失败不回滚、不当内部错误
             notified = await _send_dm(
                 interaction, target_id, _dm_text(action, done, interaction.user),
+                # 对方收到 DM 后可以直接点「↩️ 回复」,peer_id 是操作者
+                view=_dm_reply_view(self.guild_id, done.id, interaction.user.id),
             )
             await _report(
                 interaction, _DM_NOTIFIED_TEXT if notified else _DM_FAILED_TEXT,
@@ -869,7 +1229,13 @@ class BottleDetailView(ui.View):
         if target_id == self.user_id:
             await _report(interaction, "❌ 不能给自己发 DM。")
             return
-        await interaction.response.send_modal(MessageModal(target_user_id=target_id))
+        await interaction.response.send_modal(
+            MessageModal(
+                target_user_id=target_id,
+                guild_id=self.guild_id,
+                bottle_id=self.bottle_id,
+            )
+        )
 
     async def _refresh(self, interaction: discord.Interaction) -> None:
         """操作后按新状态重建详情(瓶子可能已经挪池子,按钮集合会变)。"""
@@ -988,6 +1354,11 @@ class PublishConfirmView(ui.View):
             child.disabled = True
         self._resolved = True
 
+    def _finish(self, user_id: str) -> None:
+        """进入终结态:置灰所有按钮,再补一个仍然可用的「返回主界面」。"""
+        self._disable()
+        _add_back_button(self, self.cog, self.guild_id, user_id)
+
     @ui.button(label="✅ 确认发布", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, _: ui.Button):
         if self._resolved:
@@ -1001,7 +1372,7 @@ class PublishConfirmView(ui.View):
                 claim_deadline_days=self.claim_deadline_days,
             )
         except Exception as e:
-            self._disable()
+            self._finish(str(interaction.user.id))
             await interaction.response.edit_message(
                 embed=discord.Embed(
                     title="❌ 发布失败",
@@ -1013,7 +1384,7 @@ class PublishConfirmView(ui.View):
                 view=self,
             )
             return
-        self._disable()
+        self._finish(str(interaction.user.id))
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title="✅ 投放成功",
@@ -1032,7 +1403,7 @@ class PublishConfirmView(ui.View):
         if self._resolved:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
-        self._disable()
+        self._finish(str(interaction.user.id))
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title="已取消", description="瓶子未投放。",
@@ -1069,8 +1440,17 @@ class DrawBottleView(ui.View):
             child.disabled = True
         self._resolved = True
 
+    def _finish(self, user_id: str) -> None:
+        """进入终结态:置灰所有按钮,再补一个仍然可用的「返回主界面」。"""
+        self._disable()
+        _add_back_button(self, self.cog, self.guild_id, user_id)
+
     def _lock_current(self):
-        """跳过当前瓶子:认领 / 跳过置灰,「再捞一个」保持可用。"""
+        """跳过当前瓶子:认领 / 跳过置灰,「再捞一个」保持可用。
+
+        跳过不是终结态,所以这里只置灰、不加返回按钮 —— 用户很可能想直接换
+        一个瓶子,先给「再捞一个」。
+        """
         self.claim.disabled = True
         self.skip.disabled = True
         self._skipped = True
@@ -1086,7 +1466,7 @@ class DrawBottleView(ui.View):
                 bottle_id=self.bottle_id,
             )
         except Exception as e:
-            self._disable()
+            self._finish(str(interaction.user.id))
             await interaction.response.edit_message(
                 embed=discord.Embed(
                     title="❌ 认领失败",
@@ -1099,7 +1479,7 @@ class DrawBottleView(ui.View):
             )
             return
 
-        self._disable()
+        self._finish(str(interaction.user.id))
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title="✅ 认领成功",
@@ -1118,6 +1498,7 @@ class DrawBottleView(ui.View):
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
         self._lock_current()
+        _add_back_button(self, self.cog, self.guild_id, str(interaction.user.id))
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title="⏭️ 已跳过",
@@ -1139,15 +1520,29 @@ class DrawBottleView(ui.View):
                 exclude_author_id=str(interaction.user.id),
                 exclude_ids=self.seen_ids,
             )
-            counts = svc.get_counts()
+            # 口径和 pick_random_available 一致:排除自己的 + 本轮已看过的(含刚
+            # 捞到的这个),否则「还能捞到几个」会虚高。
+            drawable = svc.count_available_for(
+                exclude_author_id=str(interaction.user.id),
+                exclude_ids=self.seen_ids | {bottle.id} if bottle else self.seen_ids,
+            )
         except Exception as e:
-            await _report(
-                interaction, error_feedback(e, f"再捞一个失败 guild={self.guild_id}"),
+            # 出错也是终结态:留在一个只有「再捞一个」的半死视图上没意义。
+            self._finish(str(interaction.user.id))
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="❌ 再捞一个失败",
+                    description=error_feedback(
+                        e, f"再捞一个失败 guild={self.guild_id}",
+                    ),
+                    color=discord.Color.red(),
+                ),
+                view=self,
             )
             return
 
         if bottle is None:
-            self._disable()
+            self._finish(str(interaction.user.id))
             await interaction.edit_original_response(
                 embed=discord.Embed(
                     title="🌊 海里已经没有瓶子了",
@@ -1164,7 +1559,7 @@ class DrawBottleView(ui.View):
         self.claim.disabled = False
         self.skip.disabled = False
         await interaction.edit_original_response(
-            embed=_draw_embed(bottle, counts), view=self,
+            embed=_draw_embed(bottle, drawable), view=self,
         )
 
     async def on_timeout(self):
@@ -1189,30 +1584,39 @@ class MessageModal(ui.Modal, title="发送私信"):
         ),
     )
 
-    def __init__(self, target_user_id: str):
+    def __init__(self, target_user_id: str, guild_id: int, bottle_id: str):
         super().__init__(timeout=300)
         self.target_user_id = target_user_id
+        # guild_id / bottle_id 只用来给对方 DM 挂「↩️ 回复」按钮:对方点一下
+        # 就能直接弹这个 modal 回话,不用回服务器翻面板。
+        self.guild_id = guild_id
+        self.bottle_id = bottle_id
 
     async def on_submit(self, interaction: discord.Interaction):
         content = self.message_input.component.value.strip()
         if not content:
-            await interaction.response.send_message("❌ 消息内容不能为空。", ephemeral=True)
+            await interaction.response.send_message(
+                "❌ 消息内容不能为空。", **_ephemeral_kwargs(interaction),
+            )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        # 这个 modal 有两种来源:服务器里点「联系」按钮、DM 里点「↩️ 回复」。
+        # DM 上下文不传 ephemeral(见模块 docstring)。
+        await interaction.response.defer(thinking=True, **_ephemeral_kwargs(interaction))
 
         # 取对方用户对象
         try:
             target = await interaction.client.fetch_user(int(self.target_user_id))
         except (ValueError, discord.NotFound):
             await interaction.followup.send(
-                "❌ 找不到对方(可能已不在服务器,或 ID 无效)。", ephemeral=True
+                "❌ 找不到对方(可能已不在服务器,或 ID 无效)。",
+                **_ephemeral_kwargs(interaction),
             )
             return
         except Exception as e:
             await interaction.followup.send(
                 error_feedback(e, f"拉取用户信息失败 target={self.target_user_id}"),
-                ephemeral=True,
+                **_ephemeral_kwargs(interaction),
             )
             return
 
@@ -1224,7 +1628,11 @@ class MessageModal(ui.Modal, title="发送私信"):
             f"—— 来自漂流瓶"
         )
         try:
-            await target.send(dm_text)
+            # peer_id 是发送者:对方点回复按钮时,校验「不能给自己发私信」用的就是它
+            await target.send(
+                dm_text,
+                view=_dm_reply_view(self.guild_id, self.bottle_id, sender.id),
+            )
         except discord.Forbidden:
             await interaction.followup.send(
                 f"❌ 无法送达 DM 给 {target.mention}。\n\n"
@@ -1232,17 +1640,17 @@ class MessageModal(ui.Modal, title="发送私信"):
                 f"• 对方在 discord 设置里**关闭了**'允许来自服务器成员的私信'\n"
                 f"• 你不是对方的好友(对方可能开启了'仅好友可私信')\n\n"
                 f"请联系对方调整隐私设置后再试。",
-                ephemeral=True,
+                **_ephemeral_kwargs(interaction),
             )
             return
         except Exception as e:
             await interaction.followup.send(
                 error_feedback(e, f"DM 发送失败 target={self.target_user_id}"),
-                ephemeral=True,
+                **_ephemeral_kwargs(interaction),
             )
             return
 
         await interaction.followup.send(
             f"✅ 已 DM 给 {target.mention}。",
-            ephemeral=True,
+            **_ephemeral_kwargs(interaction),
         )
