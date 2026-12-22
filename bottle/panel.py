@@ -5,7 +5,7 @@
 - BottleEntryView:用户点入口后 bot 发的 ephemeral 私人面板,所有操作从这里进。
 - BottleListView(PaginatedView):「我发的」/「我捞的」列表,待办 + 已结束两级。
 - BottleDetailView:列表里选中某个瓶子后的详情 + 该状态下可用的操作。
-- DrawBottleView:盲抽结果(认领 / 跳过 / 再捞一个)。
+- DrawBottleView:盲抽结果(认领 / 再捞一个 / 举报)。
 - 所有视图切换都在同一条 ephemeral 消息里靠 edit_message 完成,不发新消息、不刷屏。
 
 视图切换铁律:新视图接管消息前必须先 stop() 旧视图。旧视图的 timeout 任务还在跑,
@@ -1553,13 +1553,10 @@ class PublishConfirmView(ui.View):
         await _disable_and_edit_on_timeout(self, self.message, "PublishConfirmView")
 
 
-# ============= 打捞 View(认领 / 跳过 / 再捞一个) =============
+# ============= 打捞 View(认领 / 再捞一个 / 举报) =============
 
 class DrawBottleView(ui.View):
-    """打捞到的瓶子 ephemeral view:认领 / 跳过 / 再捞一个。
-
-    跳过只锁住当前瓶子(认领 / 跳过置灰),保留「再捞一个」——否则用户跳过一个瓶子
-    就只能回面板重新打捞,而且很可能重复捞到同一个。
+    """打捞到的瓶子 ephemeral view:认领 / 再捞一个 / 举报。
     """
 
     def __init__(self, cog: "BottleSystemCog", guild_id: int, bottle_id: str):
@@ -1569,7 +1566,6 @@ class DrawBottleView(ui.View):
         self.bottle_id = bottle_id
         self.seen_ids: set[str] = {bottle_id}  # 本 view 已展示过的瓶子,再捞时排除
         self._resolved = False  # view 已终结:认领完成 / 海里空了 / 出错
-        self._skipped = False   # 当前瓶子已被跳过
         self._reported = False  # 当前瓶子已被举报
         self.message: Optional[discord.Message] = None
 
@@ -1590,28 +1586,16 @@ class DrawBottleView(ui.View):
             return False
         return True
 
-    def _lock_current(self):
-        """跳过当前瓶子:认领 / 跳过 / 举报置灰,「再捞一个」保持可用。
-
-        跳过不是终结态,所以这里只置灰、不加返回按钮 —— 用户很可能想直接换
-        一个瓶子,先给「再捞一个」。
-        """
-        self.claim.disabled = True
-        self.skip.disabled = True
-        self.report.disabled = True
-        self._skipped = True
-
     def _lock_reported(self, user_id: str) -> None:
         """举报成功:锁定当前瓶子,保留「再捞一个」+「返回主界面」。"""
         self.claim.disabled = True
-        self.skip.disabled = True
         self.report.disabled = True
         self._reported = True
         _add_back_button(self, self.cog, self.guild_id, user_id)
 
     @ui.button(label="🤝 认领", style=discord.ButtonStyle.success)
     async def claim(self, interaction: discord.Interaction, _: ui.Button):
-        if self._resolved or self._skipped or self._reported:
+        if self._resolved or self._reported:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
         try:
@@ -1644,33 +1628,6 @@ class DrawBottleView(ui.View):
                 color=discord.Color.green(),
             ),
             view=self,
-        )
-
-    @ui.button(label="⏭️ 跳过", style=discord.ButtonStyle.secondary)
-    async def skip(self, interaction: discord.Interaction, _: ui.Button):
-        if self._resolved or self._skipped or self._reported:
-            await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
-            return
-        self._lock_current()
-        _add_back_button(self, self.cog, self.guild_id, str(interaction.user.id))
-        await interaction.response.edit_message(
-            embed=discord.Embed(
-                title="⏭️ 已跳过",
-                description="瓶子仍在海里,别人可能捞到。\n想换一个可以点「🎣 再捞一个」。",
-                color=discord.Color.greyple(),
-            ),
-            view=self,
-        )
-
-    @ui.button(label="🚩 举报", style=discord.ButtonStyle.danger)
-    async def report(self, interaction: discord.Interaction, _: ui.Button):
-        if self._resolved or self._skipped or self._reported:
-            await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
-            return
-        await interaction.response.send_modal(
-            ReportBottleModal(
-                self.cog, self.guild_id, self.bottle_id, parent_view=self,
-            )
         )
 
     @ui.button(label="🎣 再捞一个", style=discord.ButtonStyle.primary)
@@ -1715,13 +1672,22 @@ class DrawBottleView(ui.View):
 
         self.bottle_id = result.bottle.id
         self.seen_ids.add(result.bottle.id)
-        self._skipped = False
         self._reported = False
         self.claim.disabled = False
-        self.skip.disabled = False
         self.report.disabled = False
         await interaction.edit_original_response(
             embed=_draw_embed(result.bottle, result.drawable), view=self,
+        )
+
+    @ui.button(label="🚩 举报", style=discord.ButtonStyle.danger)
+    async def report(self, interaction: discord.Interaction, _: ui.Button):
+        if self._resolved or self._reported:
+            await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            ReportBottleModal(
+                self.cog, self.guild_id, self.bottle_id, parent_view=self,
+            )
         )
 
     async def on_timeout(self):
@@ -1787,7 +1753,7 @@ class ReportBottleModal(ui.Modal, title="举报这个瓶子"):
             self.guild_id, result, str(interaction.user.id),
         )
 
-        # 锁定当前瓶子:认领 / 跳过 / 举报置灰,保留「再捞一个」与「返回主界面」
+        # 锁定当前瓶子:认领 / 举报置灰,保留「再捞一个」与「返回主界面」
         view = self._parent
         if view is not None:
             view._lock_reported(str(interaction.user.id))
