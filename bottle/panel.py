@@ -251,7 +251,7 @@ async def _ban_guard(
     if ban is None:
         return None
     return (
-        "🚫 **你在漂流瓶功能上已被禁言**\n"
+        "🚫 **你已被漂流瓶功能暂时拉黑**\n"
         f"解除时间:{_format_dt(ban.until)}\n"
         f"原因:{ban.reason}\n"
         "如有异议,请通过本服务器既有的投诉渠道申诉。"

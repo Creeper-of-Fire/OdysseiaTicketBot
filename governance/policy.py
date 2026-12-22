@@ -304,9 +304,9 @@ def format_public_policy(
             f"🚩 每日基础举报额:{effective.daily_report_base_quota} 次"
             "(个人额度会因误报被扣减)",
             f"🕐 {member_gate}",
-            f"⚖️ 阶梯功能禁言:{_penalty_ladder_text(cfg)}",
+            f"⚖️ 阶梯拉黑时长:{_penalty_ladder_text(cfg)}",
             "",
-            "被功能禁言后,请通过本服务器既有的投诉渠道申诉;bot 不设独立申诉系统。",
+            "被拉黑(暂停使用漂流瓶)后,请通过本服务器既有的投诉渠道申诉;bot 不设独立申诉系统。",
         ]
     )
 
@@ -325,7 +325,7 @@ def format_user_status(
 
     if status.is_banned:
         state_line = (
-            f"🚫 功能禁言中,解除时间 {_fmt_dt(status.ban_until)}\n"
+            f"🚫 已被拉黑(暂停使用本功能),解除时间 {_fmt_dt(status.ban_until)}\n"
             f"   原因:{status.ban_reason or '未填写'}\n"
             f"   申诉:请通过本服务器既有的投诉渠道提交。"
         )

@@ -465,12 +465,12 @@ class BottleService:
         )
 
     async def _require_not_banned(self, user_id: str) -> None:
-        """功能禁言全局统一拦截(唯一实现,所有业务入口共用)。"""
+        """功能黑名单全局统一拦截(唯一实现,所有业务入口共用)。"""
         ban = await self.get_ban(user_id)
         if ban is None:
             return
         raise UserBannedError(
-            f"你在漂流瓶功能上已被禁言,解除时间:{_fmt_cn(ban.until)}。\n"
+            f"你已被漂流瓶功能暂时拉黑,解除时间:{_fmt_cn(ban.until)}。\n"
             f"原因:{ban.reason}\n"
             f"如有异议,请通过本服务器既有的投诉渠道申诉。"
         )
@@ -1100,6 +1100,43 @@ class BottleService:
                 )
             raise BottleNotFound(f"瓶子 {bottle_id} 不存在。")
 
+    async def remove_bottle(
+        self,
+        *,
+        bottle_id: str,
+        actor_is_admin: bool = False,
+        actor_is_moderator: bool = False,
+    ) -> Bottle:
+        """真正的下架:从所有池子(含 expired)彻底移除指定瓶子。
+
+        与 expire_bottle 的区别:
+        - expire_bottle 只是挪进 expired 池,作者与原认领者仍能在「已结束」里看到原文,
+          且历史私信里的「回复」按钮仍能找到这个瓶子;
+        - remove_bottle 会把瓶子从所有池子彻底移除,不再展示在任何人的列表里,
+          关联 DM 回复按钮也会立刻失效(原文快照由调用层写进留档)。
+
+        Raises:
+            PermissionDenied: 非管理员也非风纪委员。
+            BottleNotFound: 5 个池子都找不到该瓶子。
+        """
+        if not (actor_is_admin or actor_is_moderator):
+            raise PermissionDenied("下架瓶子需要管理员或风纪委员权限。")
+
+        async with self._lock:
+            pool = self._pool()
+            for attr in _POOL_NAMES:
+                lst = getattr(pool, attr)
+                idx = next((i for i, b in enumerate(lst) if b.id == bottle_id), None)
+                if idx is not None:
+                    bottle = lst.pop(idx)
+                    await self.data_manager.save_data()
+                    logger.info(
+                        "guild %s 瓶子 %s 已彻底下架移除 (from %s)",
+                        self.guild_id, bottle_id, attr,
+                    )
+                    return bottle
+            raise BottleNotFound(f"瓶子 {bottle_id} 不存在。")
+
     # ----- 查询 -----
 
     async def get_my_released(self, user_id: str) -> dict[str, list[Bottle]]:
@@ -1400,10 +1437,11 @@ class BottleService:
                     anomalies=tuple(anomalies),
                 )
 
-            # ---- 凑够 K 票:下架 + 建案卷 + 阶梯封禁 ----
+            # ---- 凑够 K 票:彻底下架移出池子 + 建案卷留档原文 + 阶梯拉黑 ----
+            # 真正移出海里(不再塞进 expired 池让违规内容继续挂在用户列表或保留 DM 回复入口);
+            # 原文快照完整保留在 30 天滚动案卷与风纪静默留档中供申诉核对。
             pool.available.pop(idx)
             bottle.removed_by_report_at = now
-            pool.expired.append(bottle)
 
             prior = self.ledger.count_active_violations(
                 self.guild_id, self.scope, bottle.author_id,
@@ -1471,9 +1509,16 @@ class BottleService:
 
     # ----- 风纪管理与查询 -----
 
-    async def list_recent_cases(self, limit: int = 25) -> list[ViolationCase]:
-        """近期留档案卷(按时间倒序)。"""
+    async def list_recent_cases(self, limit: int | None = 25) -> list[ViolationCase]:
+        """近期留档案卷(按时间倒序);limit=None 返回全部供分页视图使用。"""
         return await self.ledger.list_cases(
+            self.guild_id, self.scope,
+            rolling_window_days=self._gov.rolling_window_days, limit=limit,
+        )
+
+    async def list_active_bans(self, limit: int | None = 25) -> list[BanRecord]:
+        """当前生效中的黑名单成员(按拉黑时间倒序);limit=None 返回全部供分页视图使用。"""
+        return await self.ledger.list_active_bans(
             self.guild_id, self.scope,
             rolling_window_days=self._gov.rolling_window_days, limit=limit,
         )
@@ -1525,12 +1570,12 @@ class BottleService:
     async def manual_ban(
         self, *, target_user_id: str, days: int, reason: str, actor_id: str
     ) -> BanRecord:
-        """风纪手动封禁(不建案卷、不留举报人 ID)。"""
+        """风纪手动拉黑(不建案卷、不留举报人 ID)。"""
         if isinstance(days, bool) or not isinstance(days, int):
-            raise InvalidBottleArgument(f"封禁天数必须是整数,收到 {days!r}。")
+            raise InvalidBottleArgument(f"拉黑天数必须是整数,收到 {days!r}。")
         if not MANUAL_BAN_MIN_DAYS <= days <= MANUAL_BAN_MAX_DAYS:
             raise InvalidBottleArgument(
-                f"封禁天数必须是 {MANUAL_BAN_MIN_DAYS} ~ {MANUAL_BAN_MAX_DAYS} 之间的整数,"
+                f"拉黑天数必须是 {MANUAL_BAN_MIN_DAYS} ~ {MANUAL_BAN_MAX_DAYS} 之间的整数,"
                 f"收到 {days}。"
             )
         now = datetime.now(timezone.utc)
@@ -1591,17 +1636,18 @@ class BottleService:
         )
 
     def search_bottles(
-        self, keyword: str = "", limit: int = 25
+        self, keyword: str = "", limit: int = 25, *, include_expired: bool = True
     ) -> list[tuple[str, Bottle]]:
-        """按关键词搜**非 expired** 的瓶子(风纪下架用);留空则列最近的。
+        """按关键词搜瓶子(风纪下架用);留空则列最近的。
 
-        返回 [(pool_name, bottle), ...],按创建时间倒序。
+        默认 include_expired=True:连已经过期/撤回但仍挂在列表里的恶劣瓶子也能被风纪搜到并彻底下架。
+        排序:非 expired 优先,同类按创建时间倒序。
         """
         needle = (keyword or "").strip().lower()
         found = [
             (pool_name, b)
             for pool_name, b in self.list_bottles()
-            if pool_name != "expired"
+            if (include_expired or pool_name != "expired")
             and (
                 not needle
                 or needle in b.title.lower()
@@ -1609,5 +1655,8 @@ class BottleService:
                 or needle in b.id.lower()
             )
         ]
-        found.sort(key=lambda item: item[1].created_at, reverse=True)
+        found.sort(
+            key=lambda item: (item[0] != "expired", item[1].created_at),
+            reverse=True,
+        )
         return found[:limit]

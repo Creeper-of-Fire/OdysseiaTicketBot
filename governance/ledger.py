@@ -240,6 +240,19 @@ class LedgerDataManager(AsyncGuildDataManager[GuildLedger]):
         scope_ledger = await self._locked_scope(guild_id, scope, now, rolling_window_days)
         return scope_ledger.active_bans.get(user_id)
 
+    async def list_active_bans(
+        self, guild_id: int, scope: str, *, now: datetime | None = None,
+        rolling_window_days: int = 30, limit: int | None = None,
+    ) -> list[BanRecord]:
+        """按拉黑时间倒序返回当前生效中的黑名单记录(先做对账清理)。"""
+        scope_ledger = await self._locked_scope(guild_id, scope, now, rolling_window_days)
+        bans = sorted(
+            scope_ledger.active_bans.values(),
+            key=lambda b: b.created_at,
+            reverse=True,
+        )
+        return bans[:limit] if limit is not None else bans
+
     async def set_ban(
         self,
         guild_id: int,

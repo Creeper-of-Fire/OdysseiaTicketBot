@@ -276,7 +276,7 @@ class BottleSystemCog(FeatureCog):
                     f"作者:<@{case.author_id}>",
                     f"瓶子:{case.title}({case.target_id})",
                     f"触发阈值:{case.threshold_k} 人(实得 {result.current_reports} 人)",
-                    f"封禁:{case.penalty_days} 天,至 {until_text}",
+                    f"功能拉黑:{case.penalty_days} 天,至 {until_text}",
                     f"案卷:{case.case_id}",
                 ],
                 content_snapshot=case.content,
@@ -286,7 +286,7 @@ class BottleSystemCog(FeatureCog):
                 await self.try_dm_user(
                     case.author_id,
                     f"🚫 你在漂流瓶里发布的「{case.title}」被社区举报,已被自动下架。\n"
-                    f"功能禁言解除时间:{until_text}\n"
+                    f"已暂时拉黑(暂停使用漂流瓶),解除时间:{until_text}\n"
                     f"原因:{ban.reason}\n\n"
                     f"如有异议,请通过本服务器既有的投诉渠道申诉。",
                 )
@@ -303,11 +303,11 @@ class BottleSystemCog(FeatureCog):
         await self.notify_anomalies(guild_id, list(result.anomalies))
 
     async def notify_manual_ban(self, guild_id: int, ban, actor_id: str, reason: str) -> None:
-        """手动封禁:静默留档 + 尝试 DM 被封者。"""
+        """手动拉黑:静默留档 + 尝试 DM 被拉黑者。"""
         until_text = discord.utils.format_dt(ban.until, style="f")
         await self.notify_audit(
             guild_id,
-            title="🔨 风纪手动封禁",
+            title="🔨 风纪手动拉黑",
             lines=[
                 f"目标:<@{ban.user_id}>",
                 f"操作者:<@{actor_id}>",
@@ -317,7 +317,7 @@ class BottleSystemCog(FeatureCog):
         )
         await self.try_dm_user(
             ban.user_id,
-            f"🚫 你在漂流瓶功能上已被风纪委员封禁。\n"
+            f"🚫 你已被风纪委员从漂流瓶功能暂时拉黑(暂停使用漂流瓶)。\n"
             f"解除时间:{until_text}\n"
             f"原因:{ban.reason}\n\n"
             f"如有异议,请通过本服务器既有的投诉渠道申诉。",
@@ -326,21 +326,21 @@ class BottleSystemCog(FeatureCog):
     async def notify_unban(
         self, guild_id: int, target_user_id: str, actor_id: str, lifted
     ) -> None:
-        """提前解封:静默留档 + 尝试 DM。lifted 为 None 表示本来就没封。"""
+        """提前移出黑名单:静默留档 + 尝试 DM。lifted 为 None 表示本来就没在黑名单里。"""
         if lifted is None:
             return
         await self.notify_audit(
             guild_id,
-            title="🔓 提前解封",
+            title="🔓 移出黑名单",
             lines=[
                 f"目标:<@{target_user_id}>",
                 f"操作者:<@{actor_id}>",
-                "案卷污点保留(仅解除封禁)",
+                "案卷污点保留(仅提前移出黑名单)",
             ],
         )
         await self.try_dm_user(
             target_user_id,
-            "✅ 你在漂流瓶功能上的封禁已被提前解除,现在可以正常使用漂流瓶了。",
+            "✅ 你已被提前移出漂流瓶黑名单,现在可以正常使用漂流瓶了。",
         )
 
     async def notify_revoke(self, guild_id: int, result, actor_id: str) -> None:
@@ -353,7 +353,7 @@ class BottleSystemCog(FeatureCog):
                 f"案卷:{case.case_id}",
                 f"作者:<@{case.author_id}>",
                 f"操作者:<@{actor_id}>",
-                f"连带解封:{'是' if result.lifted_ban is not None else '否'}",
+                f"连带移出黑名单:{'是' if result.lifted_ban is not None else '否'}",
             ],
             content_snapshot=case.content,
             reporter_ids=[r.reporter_id for r in case.reporters],
@@ -361,7 +361,7 @@ class BottleSystemCog(FeatureCog):
         if result.lifted_ban is not None:
             await self.try_dm_user(
                 case.author_id,
-                "✅ 针对你的漂流瓶举报已被风纪撤销,封禁已解除,记录已清零。",
+                "✅ 针对你的漂流瓶举报已被风纪撤销,你已移出黑名单且记录已清零。",
             )
         for mute in result.newly_muted:
             await self.notify_alert(

@@ -382,11 +382,10 @@ class TestReportClosedLoop(_BottleGovernanceTestBase):
         self.assertEqual(result.current_reports, 2)
         self.assertEqual(result.case.threshold_k, 2)
 
-        # 瓶子已经离开海里并标记为举报下架
-        pools = {name: b.id for name, b in svc.list_bottles()}
-        self.assertEqual(pools.get("expired"), bottle.id)
-        stored = svc.find_bottle(bottle.id)
-        self.assertIsNotNone(stored.removed_by_report_at)
+        # 瓶子已从所有池子彻底下架移除(不再挂在列表或保留 DM 回复入口);
+        # 原文快照与举报人完整保留在案卷留档中。
+        self.assertIsNone(svc.find_bottle(bottle.id))
+        self.assertIsNotNone(result.bottle.removed_by_report_at)
 
         # 案卷留档了原文与完整举报人列表
         self.assertEqual(len(result.case.reporters), 2)
@@ -428,7 +427,7 @@ class TestReportClosedLoop(_BottleGovernanceTestBase):
         with self.assertRaises(UserBannedError) as ctx:
             await svc.draw_bottle(user_id="author")
         message = str(ctx.exception)
-        self.assertIn("禁言", message)
+        self.assertIn("拉黑", message)
         self.assertIn(ban.reason, message)
         self.assertIn("投诉渠道", message)
 
@@ -544,17 +543,44 @@ class TestReportClosedLoop(_BottleGovernanceTestBase):
             [name for name, b in svc.list_bottles() if b.id == bottle.id], ["expired"]
         )
 
-    async def test_search_bottles_excludes_expired(self):
+    async def test_remove_bottle_deletes_from_any_pool(self):
+        """真正的下架:从所有池子(含 expired)彻底移除,find_bottle 返回 None。"""
+        svc = self.make_report_service()
+        active = await self._release(svc, "author", "活跃瓶")
+        expired = await self._release(svc, "author", "已过期瓶")
+        await svc.expire_bottle(bottle_id=expired.id, actor_is_admin=True)
+
+        with self.assertRaises(PermissionDenied):
+            await svc.remove_bottle(bottle_id=active.id)
+
+        removed_active = await svc.remove_bottle(
+            bottle_id=active.id, actor_is_moderator=True,
+        )
+        self.assertEqual(removed_active.id, active.id)
+        self.assertIsNone(svc.find_bottle(active.id))
+
+        # 已经在 expired 池里的恶劣瓶子也能被风纪彻底移除
+        removed_expired = await svc.remove_bottle(
+            bottle_id=expired.id, actor_is_moderator=True,
+        )
+        self.assertEqual(removed_expired.id, expired.id)
+        self.assertIsNone(svc.find_bottle(expired.id))
+
+    async def test_search_bottles_includes_expired_with_active_first(self):
         svc = self.make_report_service()
         keep = await self._release(svc, "author", "保留")
-        drop = await self._release(svc, "author", "下架")
+        drop = await self._release(svc, "author", "已过期")
         await svc.expire_bottle(bottle_id=drop.id, actor_is_admin=True)
 
         found = svc.search_bottles("")
-        ids = {b.id for _, b in found}
-        self.assertIn(keep.id, ids)
-        self.assertNotIn(drop.id, ids)
+        ids = [b.id for _, b in found]
+        self.assertEqual(ids[0], keep.id)  # 非 expired 排在前面
+        self.assertIn(drop.id, ids)        # expired 也能被搜到并彻底下架
         self.assertEqual(len(svc.search_bottles("保留")), 1)
+        self.assertEqual(
+            [b.id for _, b in svc.search_bottles("", include_expired=False)],
+            [keep.id],
+        )
 
 
 # ==================================================================
@@ -795,6 +821,82 @@ class TestReviewRegressions(_BottleGovernanceTestBase):
         label = _case_label(case)
         self.assertNotIn("<@", label)
         self.assertIn("生效中", label)
+
+    async def test_remove_bottle_view_shows_preview_before_confirm(self):
+        """下架瓶子下拉选完后必须先渲染完整正文预览,绝不直接下架。"""
+        from unittest.mock import AsyncMock
+        from bottle.governance_panel import ModRemoveBottleView
+
+        svc = self.make_service()
+        bottle = await svc.release(
+            author_id="999", title="违规标题", content="这是一段需要风纪预览的正文",
+            claim_deadline_days=7,
+        )
+        cog = SimpleNamespace(
+            service_for=lambda gid: svc,
+            can_moderate=lambda interaction, gid: True,
+        )
+        view = ModRemoveBottleView(
+            cog, GUILD_ID, "mod1", [("available", bottle)], keyword="",
+        )
+        interaction = SimpleNamespace(
+            guild_id=GUILD_ID,
+            user=SimpleNamespace(id=111),
+            data={"custom_id": "remove:pick", "values": [bottle.id]},
+            response=SimpleNamespace(edit_message=AsyncMock()),
+        )
+
+        await view.interaction_check(interaction)
+
+        # 选完瓶子不能直接下架,且编辑消息中必须带完整正文预览
+        self.assertIsNotNone(svc.find_bottle(bottle.id))
+        edit_kwargs = interaction.response.edit_message.await_args.kwargs
+        embeds = edit_kwargs["embeds"]
+        self.assertEqual(len(embeds), 2)
+        self.assertIn("这是一段需要风纪预览的正文", embeds[1].fields[0].value)
+        self.assertIn("<@999>", embeds[1].description)
+
+    async def test_member_manage_paginates_blacklist_without_dumping_into_embed(self):
+        """成员管理用 PaginatedView 分页展示黑名单:每页 10 人 + 翻页按钮,正文绝不堆全员名单。"""
+        from unittest.mock import AsyncMock
+        from bottle.governance_panel import MemberManageSelectView
+
+        svc = self.make_service()
+        for i in range(15):
+            await svc.manual_ban(
+                target_user_id=str(10000 + i), days=3, reason=f"理由{i}", actor_id="mod1",
+            )
+        cog = SimpleNamespace(
+            service_for=lambda gid: svc,
+            can_moderate=lambda interaction, gid: True,
+        )
+        view = MemberManageSelectView(cog, GUILD_ID, "mod1")
+        private_msg = SimpleNamespace(id=555, edit=AsyncMock())
+        interaction = SimpleNamespace(
+            guild_id=GUILD_ID,
+            guild=None,
+            message=private_msg,
+            response=SimpleNamespace(
+                is_done=lambda: False,
+                edit_message=AsyncMock(),
+            ),
+        )
+
+        await view.show(interaction)
+
+        custom_ids = [getattr(c, "custom_id", None) for c in view.children]
+        self.assertIn("member:pick_banned", custom_ids)
+        self.assertIn("member:pick", custom_ids)
+        self.assertIn("page_next", custom_ids)
+        banned_select = next(
+            c for c in view.children if getattr(c, "custom_id", None) == "member:pick_banned"
+        )
+        self.assertEqual(len(banned_select.options), 10)
+        self.assertEqual(view.total_pages, 2)
+        # Embed 正文只写总数与简短引导,绝不把全员名单塞进正文(防超字限)
+        embed = interaction.response.edit_message.await_args.kwargs["embeds"][0]
+        self.assertIn("15 人", embed.title)
+        self.assertNotIn("<@10000>", embed.description)
 
 
 if __name__ == "__main__":

@@ -380,7 +380,7 @@ class TestTransparentText(unittest.TestCase):
             ban_reason="辱骂",
         )
         text = format_user_status(banned, self.eff, self.cfg)
-        self.assertIn("功能禁言中", text)
+        self.assertIn("已被拉黑", text)
         self.assertIn("辱骂", text)
         self.assertIn("投诉渠道", text)
 
