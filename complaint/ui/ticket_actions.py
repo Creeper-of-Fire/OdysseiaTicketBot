@@ -23,14 +23,14 @@ logger = logging.getLogger(__name__)
 
 async def _admin_ticket(
     cog: ComplaintCog, interaction: discord.Interaction, locale: str,
-    *, expected: ComplaintChannelMeta | None = None,
+    *, expected: ComplaintChannelMeta | None = None, check_lock: bool = True,
 ) -> ComplaintChannelMeta | None:
     """按钮、弹窗提交和最终确认都需要重新检查，不能依赖面板可见性。"""
     if not is_admin_check(interaction):
         key = "manage.admin_only"
     elif not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
         key = "manage.use_in_ticket"
-    elif cog.channel_manager.ticket_lock(interaction.channel.id).locked():
+    elif check_lock and cog.channel_manager.ticket_lock(interaction.channel.id).locked():
         key = "schedule.busy"
     else:
         meta = cog.channel_manager.get_channel_meta(interaction.guild.id, interaction.channel.id)
@@ -143,7 +143,7 @@ async def _save_schedule(
 
 
 async def open_resolution(cog: ComplaintCog, interaction: discord.Interaction, locale: str):
-    meta = await _admin_ticket(cog, interaction, locale)
+    meta = await _admin_ticket(cog, interaction, locale, check_lock=False)
     if meta:
         await interaction.response.send_modal(ResolutionModal(cog, meta, locale))
 
@@ -156,7 +156,7 @@ class ResolutionModal(ui.Modal):
         self.add_item(ui.Label(text=t(locale, "resolution.body"), component=self.body))
 
     async def on_submit(self, interaction: discord.Interaction):
-        meta = await _admin_ticket(self.cog, interaction, self.locale, expected=self.meta)
+        meta = await _admin_ticket(self.cog, interaction, self.locale, expected=self.meta, check_lock=False)
         if not meta:
             return
         body = self.body.value.strip()
@@ -204,7 +204,7 @@ class ResolutionPreview(ui.View):
         )
 
     async def _send(self, interaction: discord.Interaction):
-        meta = await _admin_ticket(self.cog, interaction, self.locale, expected=self.meta)
+        meta = await _admin_ticket(self.cog, interaction, self.locale, expected=self.meta, check_lock=False)
         if not meta:
             return
         # 在第一次网络等待前消费此预览，连点也只投递一次。
@@ -212,20 +212,19 @@ class ResolutionPreview(ui.View):
             await interaction.response.send_message(t(self.locale, "resolution.expired"), ephemeral=True)
             return
         self.stop()
-        async with self.cog.channel_manager.ticket_lock(interaction.channel.id):
-            await interaction.response.defer()
-            try:
-                recipient = await interaction.client.fetch_user(self.recipient_id)
-                await recipient.send(embed=self.embed, allowed_mentions=discord.AllowedMentions.none())
-                result = "resolution.sent"
-            except discord.Forbidden:
-                result = "resolution.forbidden"
-            except discord.NotFound:
-                result = "resolution.missing"
-            except (discord.HTTPException, aiohttp.ClientError, OSError):
-                result = "resolution.failed"
-            logger.info(
-                "工单私信 %s (channel=%s operator=%s recipient=%s)",
-                result, interaction.channel.id, self.author_id, self.recipient_id,
-            )
-            await interaction.edit_original_response(content=t(self.locale, result), view=None)
+        await interaction.response.defer()
+        try:
+            recipient = await interaction.client.fetch_user(self.recipient_id)
+            await recipient.send(embed=self.embed, allowed_mentions=discord.AllowedMentions.none())
+            result = "resolution.sent"
+        except discord.Forbidden:
+            result = "resolution.forbidden"
+        except discord.NotFound:
+            result = "resolution.missing"
+        except (discord.HTTPException, aiohttp.ClientError, OSError):
+            result = "resolution.failed"
+        logger.info(
+            "工单私信 %s (channel=%s operator=%s recipient=%s)",
+            result, interaction.channel.id, self.author_id, self.recipient_id,
+        )
+        await interaction.edit_original_response(content=t(self.locale, result), view=None)

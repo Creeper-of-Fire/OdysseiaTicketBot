@@ -421,6 +421,12 @@ class ManagePanelView(discord.ui.View):
             )
             return
 
+        lock = self.cog.channel_manager.ticket_lock(interaction.channel.id)
+        if lock.locked() or meta.scheduled_close:
+            key = "schedule.busy" if lock.locked() else "schedule.cancel_first"
+            await interaction.response.send_message(t(self.locale, key), ephemeral=True)
+            return
+
         cfg = self.cog.get_config(interaction.guild.id)
         view = TransferTypeSelectView(self.cog, cfg, meta.type_id, interaction.guild)
         await view.start(interaction, ephemeral=True)
@@ -457,6 +463,13 @@ class ManagePanelView(discord.ui.View):
                 t(self.locale, "manage.close_admin_only"), ephemeral=True,
             )
             return
+
+        lock = self.cog.channel_manager.ticket_lock(interaction.channel.id)
+        if lock.locked() or meta.scheduled_close:
+            key = "schedule.busy" if lock.locked() else "schedule.cancel_first"
+            await interaction.response.send_message(t(self.locale, key), ephemeral=True)
+            return
+
         await interaction.response.send_message(
             embed=build_archive_confirm_embed(
                 operator_mention=interaction.user.mention,
@@ -919,7 +932,6 @@ class TransferTypeSelectView(PaginatedView):
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)
             return
-        self._confirmed = True
 
         if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
             await interaction.response.edit_message(view=None)
@@ -943,6 +955,7 @@ class TransferTypeSelectView(PaginatedView):
 
         async with _manual_action(self.cog, interaction, meta.locale) as allowed:
             if allowed:
+                self._confirmed = True
                 await self._transfer(interaction, meta)
 
     async def _transfer(self, interaction: discord.Interaction, meta):

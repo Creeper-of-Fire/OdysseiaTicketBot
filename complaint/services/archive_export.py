@@ -271,7 +271,14 @@ async def build_archive(
             if (
                 not m.author.bot
                 and m.type in (discord.MessageType.default, discord.MessageType.reply)
-                and not (m.content or m.attachments or m.embeds or m.stickers or m.poll)
+                and not (
+                    m.content
+                    or m.attachments
+                    or m.embeds
+                    or m.stickers
+                    or m.poll
+                    or getattr(m, "message_snapshots", None)
+                )
             ):
                 raise RuntimeError("存在无法读取内容的用户消息，已停止定时关闭")
 

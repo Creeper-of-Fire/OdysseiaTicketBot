@@ -16,7 +16,7 @@ from complaint.ComplaintCog import ComplaintCog
 from complaint.config.models import ComplaintConfig
 from complaint.services.channel_meta import ComplaintChannelManager, ComplaintChannelMeta, ScheduledClose
 from complaint.ui.ticket_actions import CancelScheduleView, ResolutionModal, ScheduleModal
-from complaint.ui.views import ArchiveConfirmView, DeleteChannelView, ManagePanelView
+from complaint.ui.views import ArchiveConfirmView, DeleteChannelView, ManagePanelView, TransferTypeSelectView
 
 
 class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
@@ -325,3 +325,32 @@ class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("关闭了私信", event.edit_original_response.await_args.kwargs["content"])
         self.channel.send.assert_not_awaited()
         self.channel.delete.assert_not_awaited()
+
+    async def test_forwarded_message_allowed_in_scheduled_close(self):
+        await self.due()
+        self.message.content = ""
+        self.message.system_content = ""
+        self.message.message_snapshots = [object()]
+        await self.cog.check_scheduled_closes()
+        self.archive.send.assert_awaited_once()
+        self.channel.delete.assert_awaited_once()
+
+    async def test_schedule_blocks_close_early_and_transfer_confirm_stays_retryable(self):
+        await self.due()
+        close_event = self.interaction()
+        await self.panel._btn_close(close_event)
+        self.assertTrue(close_event.response.send_message.await_args.kwargs["ephemeral"])
+        self.assertIsNone(close_event.response.send_message.await_args.kwargs.get("view"))
+
+        view = TransferTypeSelectView(self.cog, self.cfg, "test", self.guild)
+        view._selected_type_id = "test"
+        blocked = self.interaction()
+        await view._on_confirm(blocked)
+        self.assertFalse(view._confirmed)
+        self.assertTrue(blocked.response.send_message.await_args.kwargs["ephemeral"])
+
+    async def test_resolution_dm_not_blocked_by_ticket_lock(self):
+        async with self.manager.ticket_lock(2):
+            view = await self.preview()
+            await view._send(self.interaction())
+        self.bot.fetch_user.return_value.send.assert_awaited_once()
