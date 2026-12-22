@@ -1,17 +1,22 @@
-"""通用 Messageable 通道解析 + 静默留档 / @风纪异常告警。
+"""通用 Messageable 通道解析 + Embed 卡片静默留档 / @风纪异常告警。
 
 **硬要求:绝不限死 `discord.TextChannel`。** 通知目标可以是普通文字频道、
-子区、论坛帖子,甚至语音频道的聊天区 —— 所以解析顺序是
+子区、论坛帖子,甚至语音频道的聊天区 —— 解析顺序为
 `guild.get_channel_or_thread` → `bot.get_channel` → `await bot.fetch_channel`,
 最后只用 `isinstance(ch, discord.abc.Messageable)` 判定「能不能发消息」。
 
-发送失败**只记日志,绝不抛**:通知是旁路,业务状态已经写盘了,
-因为一条留档发不出去就把整个操作回滚是本末倒置。
+通知形态统一为结构化 `discord.Embed` 卡片(对齐 role_bot 假封禁与荣誉过期提醒风格):
+- 常规留档:静默发送 Embed 卡片(全程不 @ 任何人);
+- 异常告警:发送 Embed 卡片,配置了 `mention_role_id` 时在消息 `content` 里精确 @ 该身份组。
+
+发送失败**只记日志,绝不抛**:通知是旁路,绝不阻断业务主流程。
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
+from typing import Sequence
 
 import discord
 
@@ -19,9 +24,15 @@ from .config_models import NotificationConfig
 
 logger = logging.getLogger(__name__)
 
-# 原文快照截断长度(设计文档要求 <= 1000)与消息总长安全上限(Discord 单条 2000)。
-_SNAPSHOT_MAX = 1000
-_MESSAGE_MAX = 1900
+# Discord Embed 单 field 上限 1024,description 上限 4096。
+_FIELD_MAX = 1024
+_SNAPSHOT_MAX = 980
+
+
+def _truncate(text: str, limit: int = _FIELD_MAX) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
 
 
 async def resolve_messageable(
@@ -54,41 +65,80 @@ async def resolve_messageable(
     return ch
 
 
-def _compose(title: str, lines: list[str]) -> str:
-    body = "\n".join([f"**{title}**", *lines]) if lines else f"**{title}**"
-    return body
-
-
-def build_audit_body(
+def build_notice_embed(
     *,
     title: str,
-    lines: list[str] | None = None,
+    color: discord.Color,
+    description: str | None = None,
+    lines: Sequence[str] | None = None,
+    fields: Sequence[tuple[str, str, bool]] | None = None,
     content_snapshot: str | None = None,
-    reporter_ids: list[str] | None = None,
-) -> str:
-    """拼静默留档正文:原文快照(截断到 1000)+ 举报人 ID 列表。
+    reporter_ids: Sequence[str] | None = None,
+    footer: str | None = None,
+) -> discord.Embed:
+    """构造结构化的治理留档 / 告警 / 处罚 Embed 卡片。
 
-    举报人 ID 只出现在这条**风纪侧**消息里,绝不进被封禁者的 DM。
+    举报人 ID 只出现在风纪留档卡片里,绝不进当事人的私信卡片。
     """
-    parts = [_compose(title, list(lines or []))]
+    desc_parts: list[str] = []
+    if description:
+        desc_parts.append(description)
+    if lines:
+        desc_parts.extend(lines)
+    embed = discord.Embed(
+        title=title[:256],
+        description=_truncate("\n".join(desc_parts), 4000) if desc_parts else None,
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    for name, value, inline in fields or ():
+        embed.add_field(name=name[:256], value=_truncate(str(value)), inline=inline)
     if content_snapshot:
-        snapshot = content_snapshot
-        if len(snapshot) > _SNAPSHOT_MAX:
-            snapshot = snapshot[: _SNAPSHOT_MAX - 1] + "…"
-        parts.append(f"原文快照:\n> {snapshot}")
+        snapshot = _truncate(content_snapshot, _SNAPSHOT_MAX)
+        embed.add_field(
+            name="原文快照", value=_truncate(f"> {snapshot}"), inline=False,
+        )
     if reporter_ids:
-        parts.append("举报人 ID:" + ", ".join(f"<@{rid}>" for rid in reporter_ids))
-    return "\n".join(parts)
+        reporters_text = ", ".join(f"<@{rid}>" for rid in reporter_ids)
+        embed.add_field(
+            name=f"举报人 ({len(reporter_ids)})",
+            value=_truncate(reporters_text),
+            inline=False,
+        )
+    if footer:
+        embed.set_footer(text=footer[:2048])
+    return embed
 
 
-async def _send(
+def _log_summary(
+    title: str,
+    lines: Sequence[str] | None,
+    fields: Sequence[tuple[str, str, bool]] | None,
+    reporter_ids: Sequence[str] | None = None,
+) -> str:
+    parts = [title]
+    for name, value, _ in fields or ():
+        parts.append(f"{name}={value}".replace("\n", " "))
+    for line in lines or ():
+        parts.append(line.replace("\n", " "))
+    if reporter_ids:
+        parts.append("reporters=" + ",".join(reporter_ids))
+    return " | ".join(parts)
+
+
+async def _send_embed(
     channel: discord.abc.Messageable,
     *,
-    content: str,
+    embed: discord.Embed,
     allowed_mentions: discord.AllowedMentions,
+    content: str | None = None,
 ) -> None:
     try:
-        await channel.send(content=content[:_MESSAGE_MAX], allowed_mentions=allowed_mentions)
+        await channel.send(
+            content=content,
+            embed=embed,
+            allowed_mentions=allowed_mentions,
+        )
     except discord.HTTPException as e:
         logger.warning("治理通知发送失败(%s: %s)", type(e).__name__, e)
     except Exception:
@@ -101,28 +151,38 @@ async def send_audit(
     cfg: NotificationConfig,
     *,
     title: str,
-    lines: list[str] | None = None,
+    lines: Sequence[str] | None = None,
+    fields: Sequence[tuple[str, str, bool]] | None = None,
+    description: str | None = None,
     content_snapshot: str | None = None,
-    reporter_ids: list[str] | None = None,
+    reporter_ids: Sequence[str] | None = None,
+    color: discord.Color | None = None,
+    footer: str | None = None,
 ) -> None:
-    """常规静默留档(自动下架封禁 / 手动封禁 / 提前解封 / 误判撤销)。
+    """常规静默留档(自动下架拉黑 / 手动拉黑 / 移出黑名单 / 误判撤销 / 手动下架)。
 
-    始终写 logger.info;配置了 audit_channel_id 才真的发消息,且全程不 @ 任何人。
+    始终写 logger.info;配置了 audit_channel_id 才发 Embed 卡片,且全程不 @ 任何人。
     """
-    body = build_audit_body(
-        title=title,
-        lines=lines,
-        content_snapshot=content_snapshot,
-        reporter_ids=reporter_ids,
-    )
-    logger.info("[治理留档] %s", body.replace("\n", " | "))
+    logger.info("[治理留档] %s", _log_summary(title, lines, fields, reporter_ids))
 
     if cfg.audit_channel_id <= 0:
         return
     channel = await resolve_messageable(bot, guild, cfg.audit_channel_id)
     if channel is None:
         return
-    await _send(channel, content=body, allowed_mentions=discord.AllowedMentions.none())
+    embed = build_notice_embed(
+        title=title,
+        color=color or discord.Color.orange(),
+        description=description,
+        lines=lines,
+        fields=fields,
+        content_snapshot=content_snapshot,
+        reporter_ids=reporter_ids,
+        footer=footer,
+    )
+    await _send_embed(
+        channel, embed=embed, allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 async def send_alert(
@@ -131,15 +191,18 @@ async def send_alert(
     cfg: NotificationConfig,
     *,
     title: str,
-    lines: list[str] | None = None,
+    lines: Sequence[str] | None = None,
+    fields: Sequence[tuple[str, str, bool]] | None = None,
+    description: str | None = None,
+    color: discord.Color | None = None,
+    footer: str | None = None,
 ) -> None:
     """异常告警(累犯升级 / 举报人误报达阈值 / 宏观单日突增)。
 
-    始终写 logger.warning;mention_role_id > 0 时只 @ 这一个身份组
-    (everyone / users 一律关掉,避免把告警变成全服广播)。
+    始终写 logger.warning;发送结构化 Embed 卡片,mention_role_id > 0 时
+    只在 content 里精确 @ 这一个身份组(everyone / users 一律关掉)。
     """
-    body = _compose(title, list(lines or []))
-    logger.warning("[治理告警] %s", body.replace("\n", " | "))
+    logger.warning("[治理告警] %s", _log_summary(title, lines, fields))
 
     if cfg.alert_channel_id <= 0:
         return
@@ -147,16 +210,23 @@ async def send_alert(
     if channel is None:
         return
 
+    embed = build_notice_embed(
+        title=title,
+        color=color or discord.Color.red(),
+        description=description,
+        lines=lines,
+        fields=fields,
+        footer=footer,
+    )
     if cfg.mention_role_id > 0:
-        prefix = f"<@&{cfg.mention_role_id}>"
-        content = f"{prefix}\n{body}"[:_MESSAGE_MAX]
+        content = f"<@&{cfg.mention_role_id}>"
         allowed = discord.AllowedMentions(
             everyone=False,
             users=False,
             roles=[discord.Object(id=cfg.mention_role_id)],
         )
     else:
-        content = body[:_MESSAGE_MAX]
+        content = None
         allowed = discord.AllowedMentions.none()
 
-    await _send(channel, content=content, allowed_mentions=allowed)
+    await _send_embed(channel, content=content, embed=embed, allowed_mentions=allowed)

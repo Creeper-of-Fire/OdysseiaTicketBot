@@ -910,50 +910,58 @@ class TestNotifier(unittest.IsolatedAsyncioTestCase):
         bot = _FakeBot(fetched=category)
         self.assertIsNone(await resolve_messageable(bot, _FakeGuild(), 666))
 
-    async def test_audit_send_is_silent(self):
+    async def test_audit_send_is_silent_embed(self):
         ch = _channel()
         guild = _FakeGuild({1: ch})
         cfg = NotificationConfig(audit_channel_id=1)
         await send_audit(
             _FakeBot(), guild, cfg,
-            title="自动下架封禁",
-            lines=["作者 <@9>"],
+            title="自动下架拉黑",
+            fields=[("成员", "<@9>", False)],
             content_snapshot="很长的原文" * 400,
             reporter_ids=["r1", "r2"],
         )
         ch.send.assert_awaited_once()
         kwargs = ch.send.await_args.kwargs
+        self.assertIsNone(kwargs["content"])
+        embed = kwargs["embed"]
+        self.assertIsInstance(embed, discord.Embed)
+        self.assertEqual(embed.title, "自动下架拉黑")
         allowed = kwargs["allowed_mentions"]
         self.assertFalse(allowed.everyone)
         self.assertFalse(allowed.users)
         self.assertFalse(allowed.roles)
-        self.assertIn("<@r1>", kwargs["content"])
-        self.assertIn("原文快照", kwargs["content"])
-        self.assertLessEqual(len(kwargs["content"]), 1900)
+        field_map = {f.name: f.value for f in embed.fields}
+        self.assertIn("原文快照", field_map)
+        self.assertLessEqual(len(field_map["原文快照"]), 1024)
+        self.assertIn("<@r1>", field_map["举报人 (2)"])
 
     async def test_audit_without_channel_only_logs(self):
         cfg = NotificationConfig()
         await send_audit(_FakeBot(), None, cfg, title="仅日志")
 
-    async def test_alert_mentions_only_configured_role(self):
+    async def test_alert_mentions_only_configured_role_with_embed(self):
         ch = _channel()
         guild = _FakeGuild({2: ch})
         cfg = NotificationConfig(alert_channel_id=2, mention_role_id=777)
         await send_alert(_FakeBot(), guild, cfg, title="累犯升级", lines=["用户 <@9>"])
         kwargs = ch.send.await_args.kwargs
-        self.assertTrue(kwargs["content"].startswith("<@&777>"))
+        self.assertEqual(kwargs["content"], "<@&777>")
+        self.assertIsInstance(kwargs["embed"], discord.Embed)
+        self.assertEqual(kwargs["embed"].title, "累犯升级")
         allowed = kwargs["allowed_mentions"]
         self.assertFalse(allowed.everyone)
         self.assertFalse(allowed.users)
         self.assertEqual([r.id for r in allowed.roles], [777])
 
-    async def test_alert_without_mention_role_is_silent(self):
+    async def test_alert_without_mention_role_is_silent_embed(self):
         ch = _channel()
         guild = _FakeGuild({2: ch})
         cfg = NotificationConfig(alert_channel_id=2)
         await send_alert(_FakeBot(), guild, cfg, title="异常")
         kwargs = ch.send.await_args.kwargs
-        self.assertNotIn("<@&", kwargs["content"])
+        self.assertIsNone(kwargs["content"])
+        self.assertIsInstance(kwargs["embed"], discord.Embed)
         self.assertFalse(kwargs["allowed_mentions"].roles)
 
     async def test_send_failure_never_raises(self):

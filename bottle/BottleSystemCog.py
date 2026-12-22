@@ -45,7 +45,7 @@ from utility.permison import is_admin, is_admin_check
 
 from governance.activity import ActivityDataManager
 from governance.ledger import LedgerDataManager
-from governance.notifier import send_alert, send_audit
+from governance.notifier import build_notice_embed, send_alert, send_audit
 
 from .bottle_config import BottleConfig, BottleConfigError
 from .panel import BottlePanelView, error_feedback, send_private_panel
@@ -187,10 +187,14 @@ class BottleSystemCog(FeatureCog):
         *,
         title: str,
         lines: list[str] | None = None,
+        fields: list[tuple[str, str, bool]] | None = None,
+        description: str | None = None,
         content_snapshot: str | None = None,
         reporter_ids: list[str] | None = None,
+        color: discord.Color | None = None,
+        footer: str | None = None,
     ) -> None:
-        """常规静默留档(始终写日志,配置了频道才真的发)。发送失败绝不抛。"""
+        """常规静默留档(始终写日志,配置了频道才发 Embed 卡片)。发送失败绝不抛。"""
         try:
             cfg = self.service_for(guild_id).config
         except BottleConfigError:
@@ -198,8 +202,9 @@ class BottleSystemCog(FeatureCog):
             return
         await send_audit(
             self.bot, self._guild(guild_id), cfg.notification,
-            title=title, lines=lines,
+            title=title, lines=lines, fields=fields, description=description,
             content_snapshot=content_snapshot, reporter_ids=reporter_ids,
+            color=color, footer=footer,
         )
 
     async def notify_alert(
@@ -208,9 +213,13 @@ class BottleSystemCog(FeatureCog):
         *,
         title: str,
         lines: list[str] | None = None,
+        fields: list[tuple[str, str, bool]] | None = None,
+        description: str | None = None,
+        color: discord.Color | None = None,
+        footer: str | None = None,
         alert_key: str | None = None,
     ) -> None:
-        """异常告警;给了 alert_key 就走冷却,避免同一种异常反复 @风纪。"""
+        """异常告警(发 Embed 卡片);给了 alert_key 就走冷却,避免同一种异常反复 @风纪。"""
         try:
             svc = self.service_for(guild_id)
         except BottleConfigError:
@@ -229,7 +238,9 @@ class BottleSystemCog(FeatureCog):
                 )
                 return
         await send_alert(
-            self.bot, self._guild(guild_id), cfg.notification, title=title, lines=lines,
+            self.bot, self._guild(guild_id), cfg.notification,
+            title=title, lines=lines, fields=fields, description=description,
+            color=color, footer=footer,
         )
 
     async def notify_anomalies(self, guild_id: int, anomalies) -> None:
@@ -238,15 +249,27 @@ class BottleSystemCog(FeatureCog):
             await self.notify_alert(
                 guild_id,
                 title=f"⚠️ {alert.title}",
-                lines=[alert.detail],
+                description=alert.detail,
+                color=discord.Color.orange(),
                 alert_key=alert.kind,
             )
 
-    async def try_dm_user(self, user_id: str, text: str) -> bool:
-        """给用户发 DM;失败只记日志,绝不抛(通知失败不能回滚业务)。"""
+    async def try_dm_user(
+        self,
+        user_id: str,
+        text: str | None = None,
+        *,
+        embed: discord.Embed | None = None,
+    ) -> bool:
+        """给用户发 DM(支持 Embed 卡片);失败只记日志,绝不抛(通知失败不能回滚业务)。"""
         try:
             user = await self.bot.fetch_user(int(user_id))
-            await user.send(text)
+            if embed is not None and text is not None:
+                await user.send(content=text, embed=embed)
+            elif embed is not None:
+                await user.send(embed=embed)
+            elif text is not None:
+                await user.send(text)
         except (ValueError, discord.HTTPException) as e:
             self.logger.info(
                 "治理 DM 发送失败 target=%s (%s: %s)", user_id, type(e).__name__, e,
@@ -257,119 +280,147 @@ class BottleSystemCog(FeatureCog):
             return False
         return True
 
-    async def notify_report_result(self, guild_id: int, result, actor_id: str) -> None:
-        """举报后的通知分发。
+    @staticmethod
+    def _until_field_value(dt) -> str:
+        return f"{discord.utils.format_dt(dt, style='F')}\n({discord.utils.format_dt(dt, style='R')})"
 
-        自动下架 → 静默留档 + DM 作者(**绝不含举报人 ID**);累犯达阈值 → @风纪。
-        未达阈值时只检测宏观异常。
+    async def notify_report_result(self, guild_id: int, result, actor_id: str) -> None:
+        """举报后的通知分发(结构化 Embed 卡片)。
+
+        自动下架 → 静默留档卡片 + DM 当事人卡片(**绝不含举报人 ID**);累犯达阈值 → @风纪告警卡片。
         """
         if result.triggered_removal and result.case is not None:
             case = result.case
             ban = result.ban
-            until_text = (
-                discord.utils.format_dt(ban.until, style="f") if ban is not None else "—"
-            )
+            until_val = self._until_field_value(ban.until) if ban is not None else "—"
             await self.notify_audit(
                 guild_id,
-                title="🚩 社区举报自动下架",
-                lines=[
-                    f"作者:<@{case.author_id}>",
-                    f"瓶子:{case.title}({case.target_id})",
-                    f"触发阈值:{case.threshold_k} 人(实得 {result.current_reports} 人)",
-                    f"功能拉黑:{case.penalty_days} 天,至 {until_text}",
-                    f"案卷:{case.case_id}",
+                title="⛔ 漂流瓶自动下架与拉黑",
+                color=discord.Color.red(),
+                fields=[
+                    ("成员", f"<@{case.author_id}> (`{case.author_id}`)", False),
+                    ("涉及瓶子", f"{case.title} (`{case.target_id[:8]}`)", False),
+                    ("拉黑时长", f"{case.penalty_days} 天", True),
+                    ("解除时间", until_val, True),
+                    ("触发阈值", f"{result.current_reports} / {case.threshold_k} 人", True),
                 ],
                 content_snapshot=case.content,
                 reporter_ids=[r.reporter_id for r in case.reporters],
+                footer=f"案卷 ID: {case.case_id}",
             )
             if ban is not None:
-                await self.try_dm_user(
-                    case.author_id,
-                    f"🚫 你在漂流瓶里发布的「{case.title}」被社区举报,已被自动下架。\n"
-                    f"已暂时拉黑(暂停使用漂流瓶),解除时间:{until_text}\n"
-                    f"原因:{ban.reason}\n\n"
-                    f"如有异议,请通过本服务器既有的投诉渠道申诉。",
+                dm_embed = build_notice_embed(
+                    title="⛔ 漂流瓶自动下架与拉黑通知",
+                    color=discord.Color.red(),
+                    description="你发布的漂流瓶被多名社区成员举报，已自动下架并暂时暂停你使用漂流瓶功能。",
+                    fields=[
+                        ("涉及瓶子", case.title, False),
+                        ("拉黑时长", f"{case.penalty_days} 天", True),
+                        ("解除时间", until_val, True),
+                        ("原因", ban.reason, False),
+                        ("申诉方式", "如有异议，请通过本服务器既有的投诉渠道提交申诉。", False),
+                    ],
                 )
+                await self.try_dm_user(case.author_id, embed=dm_embed)
             if result.should_escalate:
                 await self.notify_alert(
                     guild_id,
-                    title="⚠️ 累犯升级",
-                    lines=[
-                        f"<@{case.author_id}> 在滚动窗口内的有效违规已达升级阈值,请风纪复核。",
-                        f"案卷:{case.case_id}",
+                    title="⚠️ 漂流瓶累犯升级提醒",
+                    color=discord.Color.red(),
+                    fields=[
+                        ("成员", f"<@{case.author_id}> (`{case.author_id}`)", False),
+                        ("说明", "该成员在滚动窗口内的有效违规次数已达升级阈值，请风纪委员复核。", False),
                     ],
+                    footer=f"案卷 ID: {case.case_id}",
                     alert_key=f"escalate:{case.author_id}",
                 )
         await self.notify_anomalies(guild_id, list(result.anomalies))
 
     async def notify_manual_ban(self, guild_id: int, ban, actor_id: str, reason: str) -> None:
-        """手动拉黑:静默留档 + 尝试 DM 被拉黑者。"""
-        until_text = discord.utils.format_dt(ban.until, style="f")
+        """手动拉黑:静默留档卡片 + DM 当事人处罚卡片。"""
+        until_val = self._until_field_value(ban.until)
+        days = max(1, round((ban.until - ban.created_at).total_seconds() / 86400))
         await self.notify_audit(
             guild_id,
-            title="🔨 风纪手动拉黑",
-            lines=[
-                f"目标:<@{ban.user_id}>",
-                f"操作者:<@{actor_id}>",
-                f"到期:{until_text}",
-                f"理由:{reason}",
+            title="⛔ 漂流瓶手动拉黑",
+            color=discord.Color.red(),
+            fields=[
+                ("成员", f"<@{ban.user_id}> (`{ban.user_id}`)", False),
+                ("操作者", f"<@{actor_id}> (`{actor_id}`)", False),
+                ("时长", f"{days} 天", True),
+                ("解除时间", until_val, True),
+                ("原因", reason, False),
             ],
         )
-        await self.try_dm_user(
-            ban.user_id,
-            f"🚫 你已被风纪委员从漂流瓶功能暂时拉黑(暂停使用漂流瓶)。\n"
-            f"解除时间:{until_text}\n"
-            f"原因:{ban.reason}\n\n"
-            f"如有异议,请通过本服务器既有的投诉渠道申诉。",
+        dm_embed = build_notice_embed(
+            title="⛔ 漂流瓶拉黑通知",
+            color=discord.Color.red(),
+            description="你已被风纪委员加入漂流瓶黑名单（暂时暂停使用漂流瓶功能，不影响服务器其他频道发言）。",
+            fields=[
+                ("时长", f"{days} 天", True),
+                ("解除时间", until_val, True),
+                ("原因", ban.reason, False),
+                ("申诉方式", "如有异议，请通过本服务器既有的投诉渠道提交申诉。", False),
+            ],
         )
+        await self.try_dm_user(ban.user_id, embed=dm_embed)
 
     async def notify_unban(
         self, guild_id: int, target_user_id: str, actor_id: str, lifted
     ) -> None:
-        """提前移出黑名单:静默留档 + 尝试 DM。lifted 为 None 表示本来就没在黑名单里。"""
+        """提前移出黑名单:静默留档卡片 + DM 当事人卡片。lifted 为 None 表示本来就没在黑名单里。"""
         if lifted is None:
             return
         await self.notify_audit(
             guild_id,
-            title="🔓 移出黑名单",
-            lines=[
-                f"目标:<@{target_user_id}>",
-                f"操作者:<@{actor_id}>",
-                "案卷污点保留(仅提前移出黑名单)",
+            title="🔓 漂流瓶移出黑名单",
+            color=discord.Color.green(),
+            fields=[
+                ("成员", f"<@{target_user_id}> (`{target_user_id}`)", False),
+                ("操作者", f"<@{actor_id}> (`{actor_id}`)", False),
+                ("说明", "已提前移出黑名单（案卷记录保留）", False),
             ],
         )
-        await self.try_dm_user(
-            target_user_id,
-            "✅ 你已被提前移出漂流瓶黑名单,现在可以正常使用漂流瓶了。",
+        dm_embed = build_notice_embed(
+            title="✅ 已移出漂流瓶黑名单",
+            color=discord.Color.green(),
+            description="你已被风纪委员提前移出漂流瓶黑名单，现在可以正常使用漂流瓶功能了。",
         )
+        await self.try_dm_user(target_user_id, embed=dm_embed)
 
     async def notify_revoke(self, guild_id: int, result, actor_id: str) -> None:
-        """误判撤销:静默留档 + DM 作者 + 对触发误报阈值的举报人推异常告警。"""
+        """误判撤销:静默留档卡片 + DM 作者卡片 + 举报人误报达阈值告警卡片。"""
         case = result.case
         await self.notify_audit(
             guild_id,
-            title="⚠️ 误判撤销",
-            lines=[
-                f"案卷:{case.case_id}",
-                f"作者:<@{case.author_id}>",
-                f"操作者:<@{actor_id}>",
-                f"连带移出黑名单:{'是' if result.lifted_ban is not None else '否'}",
+            title="⚠️ 漂流瓶案卷误判撤销",
+            color=discord.Color.orange(),
+            fields=[
+                ("成员", f"<@{case.author_id}> (`{case.author_id}`)", False),
+                ("操作者", f"<@{actor_id}> (`{actor_id}`)", False),
+                ("连带移出黑名单", "是" if result.lifted_ban is not None else "否", True),
             ],
             content_snapshot=case.content,
             reporter_ids=[r.reporter_id for r in case.reporters],
+            footer=f"案卷 ID: {case.case_id}",
         )
         if result.lifted_ban is not None:
-            await self.try_dm_user(
-                case.author_id,
-                "✅ 针对你的漂流瓶举报已被风纪撤销,你已移出黑名单且记录已清零。",
+            dm_embed = build_notice_embed(
+                title="✅ 漂流瓶举报已撤销",
+                color=discord.Color.green(),
+                description="针对你的漂流瓶举报经风纪核实已撤销为误判，你已移出黑名单且本次违规记录已清零。",
+                fields=[("涉及瓶子", case.title, False)],
             )
+            await self.try_dm_user(case.author_id, embed=dm_embed)
         for mute in result.newly_muted:
             await self.notify_alert(
                 guild_id,
                 title="⚠️ 举报人误报达阈值",
-                lines=[
-                    f"<@{mute.user_id}> {mute.reason}",
-                    f"恢复时间:{discord.utils.format_dt(mute.until, style='f')}",
+                color=discord.Color.orange(),
+                fields=[
+                    ("成员", f"<@{mute.user_id}> (`{mute.user_id}`)", False),
+                    ("原因", mute.reason, False),
+                    ("恢复时间", self._until_field_value(mute.until), False),
                 ],
                 alert_key=f"false_report:{mute.user_id}",
             )

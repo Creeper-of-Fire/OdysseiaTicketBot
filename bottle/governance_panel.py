@@ -882,13 +882,15 @@ class ManualBanModal(ui.Modal, title="加入漂流瓶黑名单"):
         if removed_bottle is not None:
             await self.cog.notify_audit(
                 self.guild_id,
-                title="🗑️ 风纪彻底下架瓶子",
-                lines=[
-                    f"操作者:<@{interaction.user.id}>",
-                    f"作者:<@{removed_bottle.author_id}>",
-                    f"瓶子:{removed_bottle.title}({removed_bottle.id})",
+                title="🗑️ 漂流瓶彻底下架",
+                color=discord.Color.orange(),
+                fields=[
+                    ("操作者", f"<@{interaction.user.id}> (`{interaction.user.id}`)", False),
+                    ("作者", f"<@{removed_bottle.author_id}> (`{removed_bottle.author_id}`)", False),
+                    ("涉及瓶子", f"{removed_bottle.title} (`{removed_bottle.id[:8]}`)", False),
                 ],
                 content_snapshot=removed_bottle.content,
+                footer=f"瓶子 ID: {removed_bottle.id}",
             )
             parent = self._parent_remove_view
             if parent is not None:
@@ -1092,13 +1094,15 @@ class ModRemoveBottleView(ui.View):
             return
         await self.cog.notify_audit(
             self.guild_id,
-            title="🗑️ 风纪彻底下架瓶子",
-            lines=[
-                f"操作者:<@{interaction.user.id}>",
-                f"作者:<@{bottle.author_id}>",
-                f"瓶子:{bottle.title}({bottle.id})",
+            title="🗑️ 漂流瓶彻底下架",
+            color=discord.Color.orange(),
+            fields=[
+                ("操作者", f"<@{interaction.user.id}> (`{interaction.user.id}`)", False),
+                ("作者", f"<@{bottle.author_id}> (`{bottle.author_id}`)", False),
+                ("涉及瓶子", f"{bottle.title} (`{bottle.id[:8]}`)", False),
             ],
             content_snapshot=bottle.content,
+            footer=f"瓶子 ID: {bottle.id}",
         )
         for child in self.children:
             child.disabled = True
