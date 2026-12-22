@@ -107,7 +107,6 @@ class TestEffectivePolicy(unittest.TestCase):
         self.assertEqual(eff.report_threshold, self.policy.report_k_min)
         self.assertEqual(eff.daily_release_limit, self.policy.release_daily_max)
         self.assertEqual(eff.max_active_released, self.policy.active_released_max)
-        self.assertEqual(eff.daily_draw_limit, self.policy.draw_daily_min)
         self.assertEqual(eff.max_held_effective, 1)
         self.assertEqual(eff.daily_report_base_quota, self.policy.report_daily_min)
         self.assertEqual(eff.daily_exposure_lambda, 0.0)
@@ -118,12 +117,11 @@ class TestEffectivePolicy(unittest.TestCase):
         self.assertEqual(eff.daily_exposure_lambda, 1.0)
         self.assertGreaterEqual(eff.report_threshold, self.policy.report_k_min)
         self.assertLessEqual(eff.report_threshold, self.policy.report_k_max)
-        self.assertEqual(eff.daily_draw_limit, 5)          # ceil(0.5 * 10)
         self.assertEqual(eff.max_held_effective, 3)        # ceil(0.25*10)=3,再夹到硬上限 3
         self.assertEqual(eff.daily_report_base_quota, 2)   # ceil(0.2*10)=2
 
     def test_hot_sea_shrinks_per_user_limits(self):
-        """热海况:海越大,单人每日发瓶 / 在海上限越小,打捞与持有顶到上界。"""
+        """热海况:海越大,单人每日发瓶 / 在海上限越小,持有与举报额顶到上界。"""
         eff = self._eff(
             _snapshot(
                 pool_size=200, active_users_window=100, observed_days=7,
@@ -132,7 +130,6 @@ class TestEffectivePolicy(unittest.TestCase):
         )
         self.assertEqual(eff.daily_release_limit, self.policy.release_daily_min)
         self.assertEqual(eff.max_active_released, self.policy.active_released_min)
-        self.assertEqual(eff.daily_draw_limit, self.policy.draw_daily_max)
         self.assertEqual(eff.max_held_effective, self.hard_cap)
         self.assertEqual(eff.daily_report_base_quota, self.policy.report_daily_max)
 
@@ -189,9 +186,6 @@ class TestEffectivePolicy(unittest.TestCase):
                         <= eff.max_active_released
                         <= self.policy.active_released_max
                     )
-                    self.assertTrue(
-                        self.policy.draw_daily_min <= eff.daily_draw_limit <= self.policy.draw_daily_max
-                    )
                     self.assertTrue(1 <= eff.max_held_effective <= self.hard_cap)
                     self.assertTrue(
                         self.policy.report_daily_min
@@ -220,7 +214,6 @@ class TestConfigValidation(unittest.TestCase):
             {"report_k_min": 4, "report_k_max": 3},
             {"release_daily_min": 5, "release_daily_max": 3},
             {"active_released_min": 9, "active_released_max": 5},
-            {"draw_daily_min": 20, "draw_daily_max": 15},
             {"report_daily_min": 6, "report_daily_max": 5},
         ):
             with self.subTest(kwargs=kwargs):
@@ -231,7 +224,6 @@ class TestConfigValidation(unittest.TestCase):
         for kwargs in (
             {"release_daily_min": 0},
             {"active_released_min": 0},
-            {"draw_daily_min": 0},
             {"report_daily_min": 0},
         ):
             with self.subTest(kwargs=kwargs):
@@ -350,8 +342,8 @@ class TestTransparentText(unittest.TestCase):
             str(self.snap.active_users_window),
             f"{self.eff.report_threshold} 个不同成员",
             f"每日发瓶上限:{self.eff.daily_release_limit}",
-            f"每日打捞上限:{self.eff.daily_draw_limit}",
             f"单人同时持有上限:{self.eff.max_held_effective}",
+            "打捞浏览不限次数",
             f"每日基础举报额:{self.eff.daily_report_base_quota}",
             "申诉",
         ):
@@ -377,7 +369,6 @@ class TestTransparentText(unittest.TestCase):
         )
         self.assertIn("今日发瓶:剩余", text)
         self.assertIn("同时在海:当前 2", text)
-        self.assertIn("今日打捞:剩余", text)
         self.assertIn("同时持有:当前 1", text)
 
     def test_user_status_shows_ban_and_mute(self):

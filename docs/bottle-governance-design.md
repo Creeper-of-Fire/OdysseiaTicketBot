@@ -112,15 +112,11 @@ active_released_min = 2
 active_released_max = 5
 active_released_decay = 1.5
 
-# 4) 每日打捞（抽看）上限 Q_draw = clamp(ceil(draw_ratio * B), draw_min, draw_max)
-draw_daily_min = 3
-draw_daily_max = 15
-draw_sea_ratio = 0.5
-
-# 5) 单人同时持有有效上限 H_eff = clamp(max(1, ceil(held_sea_ratio * B)), 1, max_held_per_user)
+# 4) 单人同时持有有效上限 H_eff = clamp(max(1, ceil(held_sea_ratio * B)), 1, max_held_per_user)
+# 注:只限认领(据为己有)上限,不限制打捞浏览 / 再捞一个次数
 held_sea_ratio = 0.25
 
-# 6) 每日基础举报配额 Q_report_base = clamp(ceil(report_quota_sea_ratio * B), q_min, q_max)
+# 5) 每日基础举报配额 Q_report_base = clamp(ceil(report_quota_sea_ratio * B), q_min, q_max)
 report_daily_min = 2
 report_daily_max = 5
 report_quota_sea_ratio = 0.2
@@ -146,7 +142,6 @@ mention_role_id = 0
 - `report_k_min >= 2` 且 `report_k_min <= report_k_max`
 - `release_daily_min >= 1` 且 `release_daily_min <= release_daily_max`
 - `active_released_min >= 1` 且 `active_released_min <= active_released_max`
-- `draw_daily_min >= 1` 且 `draw_daily_min <= draw_daily_max`
 - `report_daily_min >= 1` 且 `report_daily_min <= report_daily_max`
 - `sea_scale_b0 > 0`
 - `penalty_days` 非空且每项 `>= 1`
@@ -205,7 +200,6 @@ class EffectivePolicy:
     report_threshold: int           # K: 触发自动下架与处罚的去重举报人数
     daily_release_limit: int        # Q_release: 每日发瓶上限
     max_active_released: int        # A_max: 单人同时在海活跃上限（新发 + 激活沉睡）
-    daily_draw_limit: int           # Q_draw: 每日打捞（抽看）上限
     max_held_effective: int         # H_eff: 单人同时持有（认领）有效上限
     daily_report_base_quota: int    # Q_report_base: 每日基础举报额（未扣个人误报）
     daily_exposure_lambda: float    # lambda = D / max(B, 1)
@@ -234,15 +228,11 @@ class EffectivePolicy:
    a_raw = round(p.active_released_max - p.active_released_decay * math.log1p(B / p.sea_scale_b0))
    max_active_released = clamp(a_raw, p.active_released_min, p.active_released_max)
    ```
-4. **每日打捞上限 $Q_{\text{draw}}$**：
-   ```python
-   daily_draw_limit = clamp(math.ceil(p.draw_sea_ratio * B), p.draw_daily_min, p.draw_daily_max)
-   ```
-5. **单人同时持有有效上限 $H_{\text{eff}}$**：
+4. **单人同时持有有效上限 $H_{\text{eff}}$**（只限认领据为己有，打捞浏览 / 再捞一个不限次数）：
    ```python
    max_held_effective = clamp(max(1, math.ceil(p.held_sea_ratio * B)), 1, max_held_per_user)
    ```
-6. **每日基础举报额 $Q_{\text{report\_base}}$**：
+5. **每日基础举报额 $Q_{\text{report\_base}}$**：
    ```python
    daily_report_base_quota = clamp(
        math.ceil(p.report_quota_sea_ratio * B), p.report_daily_min, p.report_daily_max
@@ -420,7 +410,7 @@ async def resolve_messageable(
 2. **激活沉睡 `revive_all()`**：检查禁言 → 计算当前在海剩余空位 `slots = max(0, max_active_released - my_available_count)` → 若 `slots == 0` 抛 `QuotaExceededError` 提示当前在海已达上限；否则最多激活 `slots` 个（按 `dormant_at` 最早优先），返回 `ReviveResult(revived, remaining_dormant)`（注意：调用方和提示文案同步更新）。
 3. **打捞 `pick_random_available()`**：
    - 自动排除 `exclude_author_id`、本轮 `exclude_ids`、以及**当前用户已经举报过的瓶子**（`any(r.reporter_id == user_id for r in b.reports)`）——`count_available_for` 与 `_sea_candidates` 必须共用同一过滤逻辑！
-   - 打捞入口（`draw_bottle` 新方法或在 `pick_random_available` 传入 `actor_id` / `consume_quota=True`）：先检查禁言 → 检查今日打捞 `< daily_draw_limit` → 抽到瓶子后才扣 1 次打捞额度（海里没瓶子不扣！）。
+   - 打捞入口（`draw_bottle`）：检查禁言 → 抽瓶子 → 记入活跃度统计（抽看 / 再捞一个不限次数，海里没瓶子不记活跃度）。
 4. **认领 `claim()`**：检查禁言 → 使用动态有效上限 `max_held_effective`（`<= max_held_per_user`）校验当前持有数（只限新认领，绝不回收已认领）。
 5. **举报 `report_bottle()`**：
    - 检查禁言 → 入服天数 → 未在举报冷却 & 个人有效举报额剩余 `> 0` → 瓶子在 `available` → 不能举报自己 → 不能重复举报同一瓶子；

@@ -67,7 +67,6 @@ class EffectivePolicy:
     report_threshold: int           # K: 触发自动下架与处罚的去重举报人数
     daily_release_limit: int        # Q_release: 每日发瓶上限
     max_active_released: int        # A_max: 单人同时在海活跃上限(新发 + 激活沉睡)
-    daily_draw_limit: int           # Q_draw: 每日打捞(抽看)上限
     max_held_effective: int         # H_eff: 单人同时持有(认领)有效上限
     daily_report_base_quota: int    # Q_report_base: 每日基础举报额(未扣个人误报)
     daily_exposure_lambda: float    # lambda = D / max(B, 1)
@@ -159,21 +158,14 @@ def compute_effective_policy(
         int(a_raw), policy.active_released_min, policy.active_released_max
     )
 
-    # 4) 每日打捞上限
-    daily_draw_limit = clamp(
-        math.ceil(policy.draw_sea_ratio * pool_size),
-        policy.draw_daily_min,
-        policy.draw_daily_max,
-    )
-
-    # 5) 单人同时持有有效上限
+    # 4) 单人同时持有有效上限(只限认领据为己有,不限制抽看 / 再捞一个)
     max_held_effective = clamp(
         max(1, math.ceil(policy.held_sea_ratio * pool_size)),
         1,
         max_held_hard_cap,
     )
 
-    # 6) 每日基础举报额
+    # 5) 每日基础举报额
     daily_report_base_quota = clamp(
         math.ceil(policy.report_quota_sea_ratio * pool_size),
         policy.report_daily_min,
@@ -184,7 +176,6 @@ def compute_effective_policy(
         report_threshold=report_threshold,
         daily_release_limit=daily_release_limit,
         max_active_released=max_active_released,
-        daily_draw_limit=daily_draw_limit,
         max_held_effective=max_held_effective,
         daily_report_base_quota=daily_report_base_quota,
         daily_exposure_lambda=lam,
@@ -308,9 +299,8 @@ def format_public_policy(
             f"🚩 举报下架:同一瓶子被 {effective.report_threshold} 个不同成员举报即自动下架",
             f"📮 每日发瓶上限:{effective.daily_release_limit} 个",
             f"🌊 单人同时在海上限:{effective.max_active_released} 个(新发 + 激活沉睡合计)",
-            f"🎣 每日打捞上限:{effective.daily_draw_limit} 次",
             f"🤝 单人同时持有上限:{effective.max_held_effective} 个"
-            f"(配置硬上限 {max_held_hard_cap})",
+            f"(配置硬上限 {max_held_hard_cap},打捞浏览不限次数)",
             f"🚩 每日基础举报额:{effective.daily_report_base_quota} 次"
             "(个人额度会因误报被扣减)",
             f"🕐 {member_gate}",
@@ -359,7 +349,6 @@ def format_user_status(
 
     release_left = max(0, effective.daily_release_limit - status.releases_today)
     sea_left = max(0, effective.max_active_released - status.active_released)
-    draw_left = max(0, effective.daily_draw_limit - status.draws_today)
     held_left = max(0, effective.max_held_effective - status.held_count)
 
     base_quota = effective.daily_report_base_quota
@@ -383,7 +372,6 @@ def format_user_status(
             f"📮 今日发瓶:剩余 {release_left} / 上限 {effective.daily_release_limit}",
             f"🌊 同时在海:当前 {status.active_released} / 上限 {effective.max_active_released}"
             f"(还能再放 {sea_left})",
-            f"🎣 今日打捞:剩余 {draw_left} / 上限 {effective.daily_draw_limit}",
             f"🤝 同时持有:当前 {status.held_count} / 上限 {effective.max_held_effective}"
             f"(还能再认领 {held_left})",
             f"🚩 今日举报:{quota_text}",

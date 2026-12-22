@@ -784,27 +784,18 @@ class BottleService:
     async def draw_bottle(
         self, *, user_id: str, exclude_ids: Collection[str] | None = None
     ) -> DrawResult:
-        """打捞入口:禁言 → 今日打捞额度 → 抽瓶子(**抽到才扣额度**)。
+        """打捞入口:禁言校验 → 抽瓶子 → 记入活跃度统计(抽看 / 再捞一个不限次数)。
 
-        海里没有该用户能捞的瓶子时返回 DrawResult(None, 0) 且**不扣额度** ——
-        「海里没瓶子」不是用户的错,不该吃掉他今天的打捞次数。
+        海里没有该用户能捞的瓶子时返回 DrawResult(None, 0) 且不记活跃度。
+        「据为己有」的限制在 claim() 的动态持有上限,不卡浏览海里全部瓶子的体验。
 
         Raises:
             UserBannedError: 处于功能禁言期。
-            QuotaExceededError: 今日打捞次数已达上限。
         """
         async with self._lock:
             await self._require_not_banned(user_id)
 
             pool = self._pool()
-            _, effective = await self._policy()
-            counts = await self._user_today_counts(user_id)
-            if counts["draws"] >= effective.daily_draw_limit:
-                raise QuotaExceededError(
-                    f"今天已经捞了 {counts['draws']} 次,"
-                    f"达到今日上限 {effective.daily_draw_limit} 次,明天再来吧。"
-                )
-
             candidates = self._sea_candidates(
                 pool, user_id, exclude_ids, reported_by_id=user_id,
             )

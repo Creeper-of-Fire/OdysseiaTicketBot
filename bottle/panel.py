@@ -1681,8 +1681,8 @@ class DrawBottleView(ui.View):
         await interaction.response.defer()
         try:
             svc = self.cog.service_for(self.guild_id)
-            # 口径统一在 service:排除自己的 + 本轮已看过的 + 自己举报过的,
-            # 且**抽到才扣**今日打捞额度。
+            # 口径统一在 service:排除自己的 + 本轮已看过的 + 自己举报过的;
+            # 抽看 / 再捞一个不限次数,只记活跃度。
             result = await svc.draw_bottle(
                 user_id=str(interaction.user.id), exclude_ids=self.seen_ids,
             )

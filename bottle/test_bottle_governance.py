@@ -248,26 +248,29 @@ class TestQuotas(_BottleGovernanceTestBase):
         result = await svc.revive_all(author_id="nobody")
         self.assertEqual((result.revived, result.remaining_dormant), (0, 0))
 
-    async def test_draw_quota_and_empty_sea_does_not_consume(self):
-        """海里没瓶子时**不扣**打捞额度;有瓶子才扣,到上限就拦。"""
-        svc = self.make_service(
-            governance={"policy": {"draw_daily_min": 2, "draw_daily_max": 2}}
-        )
+    async def test_draw_browsing_is_unlimited_and_empty_sea_not_counted(self):
+        """打捞 / 再捞一个(抽看浏览)不限次数,可以把海里瓶子全过完;海空时不记活跃度。"""
+        svc = self.make_service()
         empty = await svc.draw_bottle(user_id="u1")
         self.assertIsNone(empty.bottle)
         self.assertEqual(empty.drawable, 0)
         counts = await svc._user_today_counts("u1")
         self.assertEqual(counts["draws"], 0)
 
-        for i in range(4):
+        for i in range(6):
             await self._release(svc, f"author{i}", f"t{i}")
 
-        first = await svc.draw_bottle(user_id="u1")
-        self.assertIsNotNone(first.bottle)
-        second = await svc.draw_bottle(user_id="u1")
-        self.assertIsNotNone(second.bottle)
-        with self.assertRaises(QuotaExceededError):
-            await svc.draw_bottle(user_id="u1")
+        seen: set[str] = set()
+        for _ in range(6):
+            res = await svc.draw_bottle(user_id="u1", exclude_ids=seen)
+            self.assertIsNotNone(res.bottle)
+            seen.add(res.bottle.id)
+        self.assertEqual(len(seen), 6)
+        # 全部过完之后再捞返回空
+        exhausted = await svc.draw_bottle(user_id="u1", exclude_ids=seen)
+        self.assertIsNone(exhausted.bottle)
+        counts = await svc._user_today_counts("u1")
+        self.assertEqual(counts["draws"], 6)
 
     async def test_dynamic_held_limit(self):
         """动态持有上限 H_eff = clamp(ceil(0.25*B), 1, max_held_per_user)。"""

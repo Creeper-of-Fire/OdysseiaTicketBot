@@ -43,12 +43,8 @@ class PolicyConfig(BaseModel):
     active_released_max: int = Field(default=5, ge=1)
     active_released_decay: float = Field(default=1.5, ge=0.0)
 
-    # 4) 每日打捞上限 Q_draw = clamp(ceil(draw_ratio*B), draw_min, draw_max)
-    draw_daily_min: int = Field(default=3, ge=1)
-    draw_daily_max: int = Field(default=15, ge=1)
-    draw_sea_ratio: float = Field(default=0.5, ge=0.0)
-
-    # 5) 单人同时持有有效上限 H_eff = clamp(max(1, ceil(held_sea_ratio*B)), 1, max_held_per_user)
+    # 4) 单人同时持有有效上限 H_eff = clamp(max(1, ceil(held_sea_ratio*B)), 1, max_held_per_user)
+    # 注:只限「认领(据为己有)」上限,不限制「打捞 / 再捞一个(抽看浏览)」次数。
     held_sea_ratio: float = Field(default=0.25, ge=0.0)
 
     # 6) 每日基础举报额 Q_report_base = clamp(ceil(report_quota_sea_ratio*B), q_min, q_max)
@@ -69,7 +65,6 @@ class PolicyConfig(BaseModel):
             ("report_k_min", "report_k_max"),
             ("release_daily_min", "release_daily_max"),
             ("active_released_min", "active_released_max"),
-            ("draw_daily_min", "draw_daily_max"),
             ("report_daily_min", "report_daily_max"),
         )
         for lo_name, hi_name in pairs:

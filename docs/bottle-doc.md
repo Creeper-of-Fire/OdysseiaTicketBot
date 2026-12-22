@@ -158,13 +158,12 @@
 | **举报下架阈值** | 单瓶日均被捞到的次数越多、活跃人数越多,需要的举报人数越多;但**永远不少于 2 人**,防止一个人一票就能封人 | `report_k0` / `report_alpha` / `report_active_user_ratio` / `report_k_min` / `report_k_max` |
 | **每日发瓶上限** | 海里瓶子越多,单人每天能扔的越少 | `release_daily_min` / `release_daily_max` / `release_decay` / `sea_scale_b0` |
 | **单人同时在海上限** | 同上,新发 + 激活沉睡合计 | `active_released_min` / `active_released_max` / `active_released_decay` |
-| **每日打捞上限** | 按海里瓶子数的一定比例浮动 | `draw_daily_min` / `draw_daily_max` / `draw_sea_ratio` |
-| **单人同时持有上限** | 按海里瓶子数的一定比例浮动,但**不会超过** `max_held_per_user` 这个硬上限 | `held_sea_ratio` |
+| **单人同时持有上限** | 按海里瓶子数的一定比例浮动,但**不会超过** `max_held_per_user` 这个硬上限(只限制认领据为己有,打捞浏览 / 再捞一个**不限次数**) | `held_sea_ratio` |
 | **每日基础举报额** | 按海里瓶子数的一定比例浮动;个人实际额度还要再扣掉自己的误报次数 | `report_daily_min` / `report_daily_max` / `report_quota_sea_ratio` |
 
 几个容易踩的点:
 
-- **海里没瓶子时不会扣打捞额度** —— 抽不到瓶子不算用户用掉了一次机会。
+- **打捞 / 再捞一个不限次数** —— 想把海里瓶子全部翻一遍完全可以,受限的只是「认领(同时持有)」的上限。
 - **动态上限只拦新操作,绝不回收已经认领在手的瓶子**。
 - **额度按北京时间(UTC+8)自然日重置**,不是按 UTC。
 - 面板上的「我的状态与剩余额度」会明确写出**举报额度的扣减算式**(例如"基础 5 − 近 30 天误报扣减 2 = 个人上限 3"),不会让你猜。
@@ -301,9 +300,7 @@
 | `sea_scale_b0` | 小数 > 0 | `20.0` | 海里基准规模,必须大于 0。 |
 | `active_released_min` / `active_released_max` | int ≥ 1 | `2` / `5` | 单人同时在海上限的浮动区间。 |
 | `active_released_decay` | 小数 ≥ 0 | `1.5` | 海越大时在海上限收紧的力度。 |
-| `draw_daily_min` / `draw_daily_max` | int ≥ 1 | `3` / `15` | 每日打捞上限的浮动区间。 |
-| `draw_sea_ratio` | 小数 ≥ 0 | `0.5` | 打捞上限 = 海里瓶子数 × 该比例(再夹进上面的区间)。 |
-| `held_sea_ratio` | 小数 ≥ 0 | `0.25` | 同时持有上限 = 海里瓶子数 × 该比例(再夹进 1 ~ `max_held_per_user`)。 |
+| `held_sea_ratio` | 小数 ≥ 0 | `0.25` | 同时持有(认领)上限 = 海里瓶子数 × 该比例(再夹进 1 ~ `max_held_per_user`)。 |
 | `report_daily_min` / `report_daily_max` | int ≥ 1 | `2` / `5` | 每日基础举报额的浮动区间。 |
 | `report_quota_sea_ratio` | 小数 ≥ 0 | `0.2` | 基础举报额 = 海里瓶子数 × 该比例(再夹进上面的区间)。 |
 | `anomaly_spike_ratio` | 小数 > 0 | `3.0` | 单日数量达到「窗口日均 × 该倍数」时判定为异常激增。 |
@@ -384,15 +381,10 @@ active_released_min = 2
 active_released_max = 5
 active_released_decay = 1.5
 
-# 4) 每日打捞(抽看)上限
-draw_daily_min = 3
-draw_daily_max = 15
-draw_sea_ratio = 0.5
-
-# 5) 单人同时持有有效上限
+# 4) 单人同时持有有效上限(只限认领据为己有,打捞浏览不限次数)
 held_sea_ratio = 0.25
 
-# 6) 每日基础举报配额
+# 5) 每日基础举报配额
 report_daily_min = 2
 report_daily_max = 5
 report_quota_sea_ratio = 0.2
