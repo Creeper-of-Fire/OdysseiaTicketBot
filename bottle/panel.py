@@ -48,7 +48,6 @@ import discord
 from discord import ui
 
 from utility.paginated_view import PaginatedView
-from utility.permison import is_admin_check
 
 from .bottle_config import MAX_DAYS, BottleConfigError
 from .models import Bottle
@@ -233,6 +232,68 @@ async def _send_dm(
     return True
 
 
+async def _ban_guard(
+    cog: "BottleSystemCog", guild_id: int, user_id: str
+) -> str | None:
+    """功能禁言统一拦截:被禁言则返回提示文案,否则 None。
+
+    **唯一放行入口**是公开面板的「⚙️ 规则与管理」—— 被禁言的人要能只读看到
+    自己为什么被禁、什么时候解封、怎么申诉。
+
+    配置本身不可用时返回 None:那属于「配置缺失」错误,由后续流程统一报错,
+    这里不冒充禁言。
+    """
+    try:
+        svc = cog.service_for(guild_id)
+    except BottleConfigError:
+        return None
+    ban = await svc.get_ban(user_id)
+    if ban is None:
+        return None
+    return (
+        "🚫 **你在漂流瓶功能上已被禁言**\n"
+        f"解除时间:{_format_dt(ban.until)}\n"
+        f"原因:{ban.reason}\n"
+        "如有异议,请通过本服务器既有的投诉渠道申诉。"
+    )
+
+
+async def _record_dm(cog: "BottleSystemCog", guild_id: int, sender_id: str) -> None:
+    """记一次私信(只计数)+ 触发 dm_spike 时推异常告警。失败只记日志。"""
+    try:
+        anomalies = await cog.service_for(guild_id).record_dm(sender_id)
+    except Exception:
+        logger.exception("记录漂流瓶私信计数失败 guild=%s", guild_id)
+        return
+    if anomalies:
+        await cog.notify_anomalies(guild_id, anomalies)
+
+
+async def _send_dm_with_notice(
+    interaction: discord.Interaction,
+    cog: "BottleSystemCog",
+    guild_id: int,
+    target_user_id: str,
+    text: str,
+    *,
+    view: ui.View | None = None,
+) -> bool:
+    """发 DM 并在末尾附上 toml 里的中性安全提示;成功才记一次私信计数。
+
+    提示文案刻意中性:bot 只提醒「遇到骚扰请走既有投诉渠道」,不替服务器编版规。
+    """
+    try:
+        notice = (cog.service_for(guild_id).config.dm_safety_notice or "").strip()
+    except BottleConfigError:
+        notice = ""
+    if notice:
+        text = f"{text}\n\n———\n{notice}"
+    ok = await _send_dm(interaction, target_user_id, text, view=view)
+    if ok:
+        await _record_dm(cog, guild_id, str(interaction.user.id))
+    return ok
+
+
 def _ephemeral_kwargs(interaction: discord.Interaction) -> dict[str, bool]:
     """给 send_message / followup.send 用的 ephemeral 参数。
 
@@ -283,6 +344,9 @@ def _released_status(bottle: Bottle, pool: str) -> tuple[str, str]:
         return "💤 沉睡", f"海里超期沉睡了 · {_rel_dt(bottle.dormant_at)}"
     if bottle.withdrawn_at is not None:
         return "🗑️ 已撤回", "你已撤回"
+    if bottle.removed_by_report_at is not None:
+        # 社区举报自动下架是第三种来源,不能误报成「管理员已过期」。
+        return "🚩 已下架", f"被社区举报下架 · {_rel_dt(bottle.removed_by_report_at)}"
     return "🗑️ 已过期", "管理员已过期"
 
 
@@ -304,10 +368,10 @@ def _claimed_status(bottle: Bottle, pool: str, user_id: str) -> tuple[str, str]:
 def _draw_embed(bottle: Bottle, drawable: int) -> discord.Embed:
     """打捞结果 embed(首次打捞与「再捞一个」共用)。
 
-    drawable 是「你还能捞到几个」,即 service.count_available_for() 的结论 ——
-    不是全池 available 计数。后者含自己的瓶子、也含本轮已经看过的,数出来的数字
-    用户实际捞不到,等于撒谎。口径的唯一真相源在 service,调用方自己算好传进来,
-    UI 不碰池子。
+    drawable 是「你还能捞到几个」,即 service.draw_bottle() 的 DrawResult.drawable ——
+    不是全池 available 计数。后者含自己的瓶子、也含本轮已经看过的、还含你自己举报
+    过的,数出来的数字用户实际捞不到,等于撒谎。口径的唯一真相源在 service,
+    调用方把 service 的结论传进来,UI 不碰池子。
     """
     embed = discord.Embed(
         title=f"🎣 捡到一个瓶子: {bottle.title}",
@@ -391,6 +455,13 @@ class BottleDMReplyButton(ui.DynamicItem[ui.Button], template=_DM_REPLY_TEMPLATE
             )
             return
 
+        ban_text = await _ban_guard(cog, self.guild_id, str(interaction.user.id))
+        if ban_text:
+            await interaction.response.send_message(
+                ban_text, **_ephemeral_kwargs(interaction),
+            )
+            return
+
         if svc.find_bottle(self.bottle_id) is None:
             await interaction.response.send_message(
                 "❌ 这个瓶子已经不在了,这个回复按钮失效了。",
@@ -400,6 +471,7 @@ class BottleDMReplyButton(ui.DynamicItem[ui.Button], template=_DM_REPLY_TEMPLATE
 
         await interaction.response.send_modal(
             MessageModal(
+                cog=cog,
                 target_user_id=str(self.peer_id),
                 guild_id=self.guild_id,
                 bottle_id=self.bottle_id,
@@ -461,7 +533,7 @@ class _ReviveDormantButton(ui.Button):
         panel = self._panel
         await interaction.response.defer()
         try:
-            revived = await panel.cog.service_for(panel.guild_id).revive_all(
+            result = await panel.cog.service_for(panel.guild_id).revive_all(
                 author_id=panel.user_id,
             )
         except Exception as e:
@@ -481,7 +553,16 @@ class _ReviveDormantButton(ui.Button):
                 error_feedback(e, f"激活沉睡瓶子后刷新面板失败 guild={panel.guild_id}"),
             )
             return
-        await _report(interaction, f"✅ 已把 {revived} 个沉睡的瓶子重新扔回海里。")
+        if result.remaining_dormant:
+            await _report(
+                interaction,
+                f"✅ 已把 {result.revived} 个沉睡的瓶子重新扔回海里;"
+                f"还有 {result.remaining_dormant} 个因为在海数量已达上限暂时留在海底。",
+            )
+        else:
+            await _report(
+                interaction, f"✅ 已把 {result.revived} 个沉睡的瓶子重新扔回海里。",
+            )
 
 
 def _add_back_button(
@@ -542,6 +623,12 @@ class BottlePanelView(ui.View):
         if interaction.guild_id is None:
             await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
             return
+        ban_text = await _ban_guard(
+            self.cog, interaction.guild_id, str(interaction.user.id)
+        )
+        if ban_text:
+            await interaction.response.send_message(ban_text, ephemeral=True)
+            return
         try:
             modal = PublishModal(self.cog, interaction.guild_id)
         except BottleConfigError:
@@ -573,60 +660,76 @@ class BottlePanelView(ui.View):
         user_id = str(interaction.user.id)
 
         await interaction.response.defer(ephemeral=True)
+        ban_text = await _ban_guard(self.cog, guild_id, user_id)
+        if ban_text:
+            await interaction.followup.send(ban_text, ephemeral=True)
+            return
         try:
             svc = self.cog.service_for(guild_id)
-            bottle = await svc.pick_random_available(exclude_author_id=user_id)
-            # 刚捞到的这个瓶子已经在用户手上了,不能算进「还能捞到几个」,
-            # 否则数字虚高 1。
-            drawable = svc.count_available_for(
-                exclude_author_id=user_id, exclude_ids={bottle.id} if bottle else None,
-            )
+            result = await svc.draw_bottle(user_id=user_id)
         except Exception as e:
             await interaction.followup.send(
                 error_feedback(e, f"公开面板打捞失败 guild={guild_id}"), ephemeral=True,
             )
             return
 
-        if bottle is None:
+        if result.bottle is None:
             await interaction.followup.send("🌊 海里目前没有瓶子。", ephemeral=True)
             return
 
-        view = DrawBottleView(self.cog, guild_id, bottle.id)
+        view = DrawBottleView(self.cog, guild_id, result.bottle.id)
         # 存 message 引用:DrawBottleView.on_timeout 要靠它把按钮置灰
         view.message = await interaction.followup.send(
-            embed=_draw_embed(bottle, drawable), view=view, ephemeral=True,
+            embed=_draw_embed(result.bottle, result.drawable), view=view, ephemeral=True,
         )
 
     @ui.button(
-        label="⚙️ 配置",
+        label="⚙️ 规则与管理",
         style=discord.ButtonStyle.secondary,
         custom_id="bottle:config_help",
     )
     async def config_help_button(self, interaction: discord.Interaction, _: ui.Button):
-        """给 admin 提示 toml 配置命令;非管理员点了只会看到拒绝提示。"""
+        """打开「⚙️ 规则与管理」面板(所有人可进,内容按权限分层)。
+
+        custom_id 刻意保持 bottle:config_help 不变 —— 已经发出去的旧公开面板
+        仍然能被正确派发,不需要重新发面板。
+
+        这是**唯一**对被禁言用户放行的入口:他可以只读看到自己的禁言原因、
+        到期时间与申诉指引。
+
+        公开面板是所有人共享的消息,所以必须先 defer(ephemeral=True) 再编辑
+        「本次交互的原始响应」—— 绝不能 edit_message 改公共面板本身。
+        """
         if interaction.guild_id is None:
             await interaction.response.send_message("❌ 只能在服务器中使用。", ephemeral=True)
             return
-        # 判据与命令侧一致:走 utility.permison 的 is_admin_check(基于 config 的
-        # ADMIN_USER_IDS / ADMIN_ROLE_IDS / SUPER_ADMIN_USER_IDS),不用 Discord 权限位。
-        # 之前用 guild_permissions.manage_channels,有 admin 身份但没该权限位的人被挡住。
-        if not is_admin_check(interaction):
+        try:
+            self.cog.service_for(interaction.guild_id)
+        except BottleConfigError:
             await interaction.response.send_message(
-                "❌ **权限不足**\n这个按钮需要**管理员**权限。", ephemeral=True,
+                "❌ 本服务器漂流瓶未配置或配置非法,"
+                "请管理员在「漂流瓶管理」命令组下运行「上传配置」。",
+                ephemeral=True,
             )
             return
-        # 刻意只写本地名:命令前缀会改,本地名不会(AGENTS.md 命令命名约定)。
-        await interaction.response.send_message(
-            (
-                "📦 **漂流瓶配置管理**\n\n"
-                "以下命令都在「漂流瓶管理」命令组下:\n"
-                "• 「上传配置」— 上传新的 toml(需要 SHA-256 校验)\n"
-                "• 「下载配置」— 下载当前 toml + 教程\n"
-                "• 「查看配置哈希」— 查看当前 SHA-256\n\n"
-                "完整字段说明见「下载配置」附带的教程文档。"
-            ),
-            ephemeral=True,
+
+        # 公开面板是所有人共享的消息:必须 defer(ephemeral=True, thinking=True)
+        # 再用 followup.send 发一条全新的 ephemeral 消息(同 send_private_panel)。
+        # 绝不能 defer(thinking=False) + edit_original_response —— 那会把公共面板
+        # 覆写成点击者的私人规则面板。
+        from .governance_panel import BottleGovernanceView
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        view = BottleGovernanceView(
+            self.cog, interaction.guild_id, str(interaction.user.id)
         )
+        try:
+            await view.send(interaction)
+        except Exception as e:
+            await interaction.followup.send(
+                error_feedback(e, f"打开规则面板失败 guild={interaction.guild_id}"),
+                ephemeral=True,
+            )
 
 
 async def send_private_panel(
@@ -647,6 +750,12 @@ async def send_private_panel(
             "请管理员在「漂流瓶管理」命令组下运行「上传配置」。",
             ephemeral=True,
         )
+        return
+
+    # /漂流瓶 面板 与公开面板「🌊 我的漂流瓶」共用这一个入口,禁言拦截也只写一次。
+    ban_text = await _ban_guard(cog, guild_id, str(interaction.user.id))
+    if ban_text:
+        await interaction.response.send_message(ban_text, ephemeral=True)
         return
 
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -688,11 +797,15 @@ class BottleEntryView(ui.View):
         self._revive_button: Optional[_ReviveDormantButton] = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        """补齐 user_id / message 引用(cog 只传 (cog, guild_id) 时用得到)。"""
+        """补齐 user_id / message 引用(cog 只传 (cog, guild_id) 时用得到)+ 禁言拦截。"""
         if self.user_id is None:
             self.user_id = str(interaction.user.id)
         if self.message is None:
             self.message = interaction.message
+        ban_text = await _ban_guard(self.cog, self.guild_id, str(interaction.user.id))
+        if ban_text:
+            await _report(interaction, ban_text)
+            return False
         return True
 
     def _set_revive_button(self, dormant: int) -> None:
@@ -761,25 +874,22 @@ class BottleEntryView(ui.View):
         await interaction.response.defer()
         try:
             svc = self.cog.service_for(self.guild_id)
-            bottle = await svc.pick_random_available(exclude_author_id=self.user_id)
-            # 刚捞到的这个瓶子已经在用户手上了,不能算进「还能捞到几个」,
-            # 否则数字虚高 1。
-            drawable = svc.count_available_for(
-                exclude_author_id=self.user_id, exclude_ids={bottle.id} if bottle else None,
-            )
+            # draw_bottle 内部已经做了禁言 + 每日打捞额度校验,并且**抽到才扣额度**;
+            # 自己举报过的瓶子也不会再被捞到。
+            result = await svc.draw_bottle(user_id=self.user_id)
         except Exception as e:
             await _report(
                 interaction, error_feedback(e, f"打捞失败 guild={self.guild_id}"),
             )
             return
 
-        if bottle is None:
+        if result.bottle is None:
             await _report(interaction, "🌊 海里目前没有瓶子。")
             return
 
         self.stop()
-        view = DrawBottleView(self.cog, self.guild_id, bottle.id)
-        await _take_over(interaction, view, [_draw_embed(bottle, drawable)])
+        view = DrawBottleView(self.cog, self.guild_id, result.bottle.id)
+        await _take_over(interaction, view, [_draw_embed(result.bottle, result.drawable)])
 
     @ui.button(label="📤 我发的", style=discord.ButtonStyle.secondary, custom_id="bottle:private_released")
     async def released_button(self, interaction: discord.Interaction, _: ui.Button):
@@ -943,6 +1053,12 @@ class BottleListView(PaginatedView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         custom_id = (interaction.data or {}).get("custom_id") or ""
         try:
+            ban_text = await _ban_guard(
+                self.cog, self.guild_id, str(interaction.user.id)
+            )
+            if ban_text:
+                await _report(interaction, ban_text)
+                return False
             if custom_id.startswith("page_"):
                 await self._handle_pagination(interaction)
                 return False
@@ -1127,6 +1243,12 @@ class BottleDetailView(ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         custom_id = (interaction.data or {}).get("custom_id") or ""
         try:
+            ban_text = await _ban_guard(
+                self.cog, self.guild_id, str(interaction.user.id)
+            )
+            if ban_text:
+                await _report(interaction, ban_text)
+                return False
             if custom_id.startswith("act:"):
                 await self._handle(interaction, custom_id.split(":", 1)[1])
                 return False
@@ -1205,8 +1327,9 @@ class BottleDetailView(ui.View):
 
         if target_id:
             # service 层不发 DM,通知全部在 panel 层做;失败不回滚、不当内部错误
-            notified = await _send_dm(
-                interaction, target_id, _dm_text(action, done, interaction.user),
+            notified = await _send_dm_with_notice(
+                interaction, self.cog, self.guild_id, target_id,
+                _dm_text(action, done, interaction.user),
                 # 对方收到 DM 后可以直接点「↩️ 回复」,peer_id 是操作者
                 view=_dm_reply_view(self.guild_id, done.id, interaction.user.id),
             )
@@ -1231,6 +1354,7 @@ class BottleDetailView(ui.View):
             return
         await interaction.response.send_modal(
             MessageModal(
+                cog=self.cog,
                 target_user_id=target_id,
                 guild_id=self.guild_id,
                 bottle_id=self.bottle_id,
@@ -1300,6 +1424,10 @@ class PublishModal(ui.Modal, title="发布漂流瓶"):
         self.claim_deadline_days_input.component.default = str(cfg.claim_deadline_days_default)
 
     async def on_submit(self, interaction: discord.Interaction):
+        ban_text = await _ban_guard(self.cog, self.guild_id, str(interaction.user.id))
+        if ban_text:
+            await interaction.response.send_message(ban_text, ephemeral=True)
+            return
         try:
             deadline = int(self.claim_deadline_days_input.component.value)
         except ValueError:
@@ -1360,6 +1488,13 @@ class PublishConfirmView(ui.View):
         self._disable()
         _add_back_button(self, self.cog, self.guild_id, user_id)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        ban_text = await _ban_guard(self.cog, self.guild_id, str(interaction.user.id))
+        if ban_text:
+            await _report(interaction, ban_text)
+            return False
+        return True
+
     @ui.button(label="✅ 确认发布", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, _: ui.Button):
         if self._resolved:
@@ -1371,6 +1506,7 @@ class PublishConfirmView(ui.View):
                 title=self.title,
                 content=self.content,
                 claim_deadline_days=self.claim_deadline_days,
+                member_joined_at=getattr(interaction.user, "joined_at", None),
             )
         except Exception as e:
             self._finish(str(interaction.user.id))
@@ -1434,6 +1570,7 @@ class DrawBottleView(ui.View):
         self.seen_ids: set[str] = {bottle_id}  # 本 view 已展示过的瓶子,再捞时排除
         self._resolved = False  # view 已终结:认领完成 / 海里空了 / 出错
         self._skipped = False   # 当前瓶子已被跳过
+        self._reported = False  # 当前瓶子已被举报
         self.message: Optional[discord.Message] = None
 
     def _disable(self):
@@ -1446,19 +1583,35 @@ class DrawBottleView(ui.View):
         self._disable()
         _add_back_button(self, self.cog, self.guild_id, user_id)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        ban_text = await _ban_guard(self.cog, self.guild_id, str(interaction.user.id))
+        if ban_text:
+            await _report(interaction, ban_text)
+            return False
+        return True
+
     def _lock_current(self):
-        """跳过当前瓶子:认领 / 跳过置灰,「再捞一个」保持可用。
+        """跳过当前瓶子:认领 / 跳过 / 举报置灰,「再捞一个」保持可用。
 
         跳过不是终结态,所以这里只置灰、不加返回按钮 —— 用户很可能想直接换
         一个瓶子,先给「再捞一个」。
         """
         self.claim.disabled = True
         self.skip.disabled = True
+        self.report.disabled = True
         self._skipped = True
+
+    def _lock_reported(self, user_id: str) -> None:
+        """举报成功:锁定当前瓶子,保留「再捞一个」+「返回主界面」。"""
+        self.claim.disabled = True
+        self.skip.disabled = True
+        self.report.disabled = True
+        self._reported = True
+        _add_back_button(self, self.cog, self.guild_id, user_id)
 
     @ui.button(label="🤝 认领", style=discord.ButtonStyle.success)
     async def claim(self, interaction: discord.Interaction, _: ui.Button):
-        if self._resolved or self._skipped:
+        if self._resolved or self._skipped or self._reported:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
         try:
@@ -1495,7 +1648,7 @@ class DrawBottleView(ui.View):
 
     @ui.button(label="⏭️ 跳过", style=discord.ButtonStyle.secondary)
     async def skip(self, interaction: discord.Interaction, _: ui.Button):
-        if self._resolved or self._skipped:
+        if self._resolved or self._skipped or self._reported:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
         self._lock_current()
@@ -1509,6 +1662,17 @@ class DrawBottleView(ui.View):
             view=self,
         )
 
+    @ui.button(label="🚩 举报", style=discord.ButtonStyle.danger)
+    async def report(self, interaction: discord.Interaction, _: ui.Button):
+        if self._resolved or self._skipped or self._reported:
+            await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            ReportBottleModal(
+                self.cog, self.guild_id, self.bottle_id, parent_view=self,
+            )
+        )
+
     @ui.button(label="🎣 再捞一个", style=discord.ButtonStyle.primary)
     async def redraw(self, interaction: discord.Interaction, _: ui.Button):
         if self._resolved:
@@ -1517,15 +1681,10 @@ class DrawBottleView(ui.View):
         await interaction.response.defer()
         try:
             svc = self.cog.service_for(self.guild_id)
-            bottle = await svc.pick_random_available(
-                exclude_author_id=str(interaction.user.id),
-                exclude_ids=self.seen_ids,
-            )
-            # 口径和 pick_random_available 一致:排除自己的 + 本轮已看过的(含刚
-            # 捞到的这个),否则「还能捞到几个」会虚高。
-            drawable = svc.count_available_for(
-                exclude_author_id=str(interaction.user.id),
-                exclude_ids=self.seen_ids | {bottle.id} if bottle else self.seen_ids,
+            # 口径统一在 service:排除自己的 + 本轮已看过的 + 自己举报过的,
+            # 且**抽到才扣**今日打捞额度。
+            result = await svc.draw_bottle(
+                user_id=str(interaction.user.id), exclude_ids=self.seen_ids,
             )
         except Exception as e:
             # 出错也是终结态:留在一个只有「再捞一个」的半死视图上没意义。
@@ -1542,7 +1701,7 @@ class DrawBottleView(ui.View):
             )
             return
 
-        if bottle is None:
+        if result.bottle is None:
             self._finish(str(interaction.user.id))
             await interaction.edit_original_response(
                 embed=discord.Embed(
@@ -1554,17 +1713,101 @@ class DrawBottleView(ui.View):
             )
             return
 
-        self.bottle_id = bottle.id
-        self.seen_ids.add(bottle.id)
+        self.bottle_id = result.bottle.id
+        self.seen_ids.add(result.bottle.id)
         self._skipped = False
+        self._reported = False
         self.claim.disabled = False
         self.skip.disabled = False
+        self.report.disabled = False
         await interaction.edit_original_response(
-            embed=_draw_embed(bottle, drawable), view=self,
+            embed=_draw_embed(result.bottle, result.drawable), view=self,
         )
 
     async def on_timeout(self):
         await _disable_and_edit_on_timeout(self, self.message, "DrawBottleView")
+
+
+# ============= 举报 Modal =============
+
+class ReportBottleModal(ui.Modal, title="举报这个瓶子"):
+    """举报理由弹窗。至少 2 个字,防手滑误点。"""
+
+    reason_input = ui.Label(
+        text="举报理由(至少 2 个字)",
+        component=ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            min_length=2,
+            max_length=200,
+            placeholder="请简述这个瓶子哪里违规",
+        ),
+    )
+
+    def __init__(
+        self,
+        cog: "BottleSystemCog",
+        guild_id: int,
+        bottle_id: str,
+        parent_view: "DrawBottleView | None" = None,
+    ):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.bottle_id = bottle_id
+        self._parent = parent_view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        reason = (self.reason_input.component.value or "").strip()
+        if len(reason) < 2:
+            await interaction.response.send_message(
+                "❌ 举报理由至少 2 个字。", **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        await interaction.response.defer(**_ephemeral_kwargs(interaction))
+        try:
+            svc = self.cog.service_for(self.guild_id)
+            result = await svc.report_bottle(
+                reporter_id=str(interaction.user.id),
+                bottle_id=self.bottle_id,
+                reason=reason,
+                member_joined_at=getattr(interaction.user, "joined_at", None),
+            )
+        except Exception as e:
+            await interaction.followup.send(
+                error_feedback(
+                    e, f"举报失败 guild={self.guild_id} bottle={self.bottle_id}",
+                ),
+                **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        # 通知:自动下架 → DM 作者(**不含举报人 ID**)+ 静默留档 / 升级告警
+        await self.cog.notify_report_result(
+            self.guild_id, result, str(interaction.user.id),
+        )
+
+        # 锁定当前瓶子:认领 / 跳过 / 举报置灰,保留「再捞一个」与「返回主界面」
+        view = self._parent
+        if view is not None:
+            view._lock_reported(str(interaction.user.id))
+            if view.message is not None:
+                try:
+                    await view.message.edit(view=view)
+                except discord.HTTPException:
+                    logger.debug("举报后锁定打捞视图失败", exc_info=True)
+
+        if result.triggered_removal:
+            text = (
+                f"✅ 举报已提交({result.current_reports}/{result.threshold})。"
+                "该瓶子已达举报阈值,已被自动下架,作者已被处理。"
+            )
+        else:
+            text = (
+                f"✅ 举报已提交({result.current_reports}/{result.threshold})。"
+                "感谢你帮社区把关。"
+            )
+        await interaction.followup.send(text, **_ephemeral_kwargs(interaction))
 
 
 # ============= 联系对方的 DM Modal =============
@@ -1587,12 +1830,14 @@ class MessageModal(ui.Modal, title="发送私信"):
 
     def __init__(
         self,
+        cog: "BottleSystemCog",
         target_user_id: str,
         guild_id: int,
         bottle_id: str,
         bottle_title: str | None = None,
     ):
         super().__init__(timeout=300)
+        self.cog = cog
         self.target_user_id = target_user_id
         # guild_id / bottle_id 只用来给对方 DM 挂「↩️ 回复」按钮:对方点一下
         # 就能直接弹这个 modal 回话,不用回服务器翻面板。
@@ -1607,6 +1852,14 @@ class MessageModal(ui.Modal, title="发送私信"):
         if not content:
             await interaction.response.send_message(
                 "❌ 消息内容不能为空。", **_ephemeral_kwargs(interaction),
+            )
+            return
+
+        # 发送前先查功能禁言:被禁言的人不能再通过漂流瓶私信骚扰别人。
+        ban_text = await _ban_guard(self.cog, self.guild_id, str(interaction.user.id))
+        if ban_text:
+            await interaction.response.send_message(
+                ban_text, **_ephemeral_kwargs(interaction),
             )
             return
 
@@ -1637,6 +1890,13 @@ class MessageModal(ui.Modal, title="发送私信"):
             f"{content}\n\n"
             f"—— 来自漂流瓶"
         )
+        # 末尾附上 toml 里的中性安全提醒(留空则不附)。
+        try:
+            notice = (self.cog.service_for(self.guild_id).config.dm_safety_notice or "").strip()
+        except BottleConfigError:
+            notice = ""
+        if notice:
+            dm_text = f"{dm_text}\n\n———\n{notice}"
         try:
             # peer_id 是发送者:对方点回复按钮时,校验「不能给自己发私信」用的就是它
             await target.send(
@@ -1668,6 +1928,9 @@ class MessageModal(ui.Modal, title="发送私信"):
             f"✅ 已 DM 给 {target.mention}\n\n{content}",
             **_ephemeral_kwargs(interaction),
         )
+
+        # 只计数,不存内容;触发 dm_spike 时推异常告警。
+        await _record_dm(self.cog, self.guild_id, str(interaction.user.id))
 
         # 服务器上下文额外给自己 DM 一份存底:ephemeral 反馈会消失(客户端重启 /
         # 15 分钟),DM 里留一份才能回看「我给谁、就哪个心愿、发了什么」。

@@ -43,6 +43,10 @@ from utility.command_naming import prefixed_group
 from utility.feature_cog import FeatureCog
 from utility.permison import is_admin, is_admin_check
 
+from governance.activity import ActivityDataManager
+from governance.ledger import LedgerDataManager
+from governance.notifier import send_alert, send_audit
+
 from .bottle_config import BottleConfig, BottleConfigError
 from .panel import BottlePanelView, error_feedback, send_private_panel
 from .service import BottleDataManager, BottleService
@@ -94,6 +98,10 @@ class BottleSystemCog(FeatureCog):
         # 已记录过"配置缺失 / 非法"完整堆栈的 guild,避免 60 秒一轮的 recycle_loop 刷屏
         self._unconfigured_guilds: set[int] = set()
         self._data_manager = BottleDataManager.get_instance(logger=self.logger)
+        # 治理数据管理器:全 bot 单例,注入给每个 per-guild BottleService。
+        # 按 guild_id + scope 隔离,未来许愿区接同一套基础设施时用 scope="wish"。
+        self._activity_manager = ActivityDataManager.get_instance(logger=self.logger)
+        self._ledger_manager = LedgerDataManager.get_instance(logger=self.logger)
 
         self.toml_manager = TomlConfigManager(
             data_dir=self.DATA_DIR,
@@ -137,13 +145,234 @@ class BottleSystemCog(FeatureCog):
                 f"服务器 {guild_id} 的漂流瓶配置缺失或非法,请管理员先上传配置。"
             ) from e
 
-        svc = BottleService(self._data_manager, guild_id, cfg)
+        svc = BottleService(
+            self._data_manager, guild_id, cfg,
+            activity_manager=self._activity_manager,
+            ledger_manager=self._ledger_manager,
+        )
         self._services[guild_id] = svc
         self._unconfigured_guilds.discard(guild_id)
         self.logger.info(
             "guild %s 漂流瓶配置已加载(max_held=%d)", guild_id, cfg.max_held_per_user,
         )
         return svc
+
+    # ----- 权限 helper -----
+
+    def can_moderate(self, interaction: discord.Interaction, guild_id: int) -> bool:
+        """风纪委员判定:持有 moderator_role_ids 任一角色,**或**顶层 bot 管理员。
+
+        顶层管理员自动享有同等风纪权限 —— 两套判据取并集,不会出现
+        「命令认身份组、面板认权限位」的两套真相。
+        """
+        try:
+            cfg = self.service_for(guild_id).config
+        except BottleConfigError:
+            return False
+        role_ids = set(cfg.governance.moderator_role_ids)
+        user = interaction.user
+        if role_ids and isinstance(user, discord.Member):
+            if not role_ids.isdisjoint({role.id for role in user.roles}):
+                return True
+        return is_admin_check(interaction)
+
+    # ----- 通知分发(供 panel.py / governance_panel.py 调用) -----
+
+    def _guild(self, guild_id: int) -> discord.Guild | None:
+        return self.bot.get_guild(guild_id)
+
+    async def notify_audit(
+        self,
+        guild_id: int,
+        *,
+        title: str,
+        lines: list[str] | None = None,
+        content_snapshot: str | None = None,
+        reporter_ids: list[str] | None = None,
+    ) -> None:
+        """常规静默留档(始终写日志,配置了频道才真的发)。发送失败绝不抛。"""
+        try:
+            cfg = self.service_for(guild_id).config
+        except BottleConfigError:
+            self.logger.warning("guild %s 漂流瓶未配置,跳过治理留档", guild_id)
+            return
+        await send_audit(
+            self.bot, self._guild(guild_id), cfg.notification,
+            title=title, lines=lines,
+            content_snapshot=content_snapshot, reporter_ids=reporter_ids,
+        )
+
+    async def notify_alert(
+        self,
+        guild_id: int,
+        *,
+        title: str,
+        lines: list[str] | None = None,
+        alert_key: str | None = None,
+    ) -> None:
+        """异常告警;给了 alert_key 就走冷却,避免同一种异常反复 @风纪。"""
+        try:
+            svc = self.service_for(guild_id)
+        except BottleConfigError:
+            self.logger.warning("guild %s 漂流瓶未配置,跳过治理告警", guild_id)
+            return
+        cfg = svc.config
+        if alert_key:
+            allowed = await svc.ledger.should_send_alert(
+                guild_id, svc.scope, alert_key,
+                cooldown_minutes=cfg.governance.policy.alert_cooldown_minutes,
+                rolling_window_days=cfg.governance.rolling_window_days,
+            )
+            if not allowed:
+                self.logger.debug(
+                    "guild %s 告警 %s 仍在冷却期,跳过", guild_id, alert_key,
+                )
+                return
+        await send_alert(
+            self.bot, self._guild(guild_id), cfg.notification, title=title, lines=lines,
+        )
+
+    async def notify_anomalies(self, guild_id: int, anomalies) -> None:
+        """宏观异常(单日举报 / 私信突增)统一入口。"""
+        for alert in anomalies:
+            await self.notify_alert(
+                guild_id,
+                title=f"⚠️ {alert.title}",
+                lines=[alert.detail],
+                alert_key=alert.kind,
+            )
+
+    async def try_dm_user(self, user_id: str, text: str) -> bool:
+        """给用户发 DM;失败只记日志,绝不抛(通知失败不能回滚业务)。"""
+        try:
+            user = await self.bot.fetch_user(int(user_id))
+            await user.send(text)
+        except (ValueError, discord.HTTPException) as e:
+            self.logger.info(
+                "治理 DM 发送失败 target=%s (%s: %s)", user_id, type(e).__name__, e,
+            )
+            return False
+        except Exception:
+            self.logger.exception("治理 DM 发送时出现非预期异常 target=%s", user_id)
+            return False
+        return True
+
+    async def notify_report_result(self, guild_id: int, result, actor_id: str) -> None:
+        """举报后的通知分发。
+
+        自动下架 → 静默留档 + DM 作者(**绝不含举报人 ID**);累犯达阈值 → @风纪。
+        未达阈值时只检测宏观异常。
+        """
+        if result.triggered_removal and result.case is not None:
+            case = result.case
+            ban = result.ban
+            until_text = (
+                discord.utils.format_dt(ban.until, style="f") if ban is not None else "—"
+            )
+            await self.notify_audit(
+                guild_id,
+                title="🚩 社区举报自动下架",
+                lines=[
+                    f"作者:<@{case.author_id}>",
+                    f"瓶子:{case.title}({case.target_id})",
+                    f"触发阈值:{case.threshold_k} 人(实得 {result.current_reports} 人)",
+                    f"封禁:{case.penalty_days} 天,至 {until_text}",
+                    f"案卷:{case.case_id}",
+                ],
+                content_snapshot=case.content,
+                reporter_ids=[r.reporter_id for r in case.reporters],
+            )
+            if ban is not None:
+                await self.try_dm_user(
+                    case.author_id,
+                    f"🚫 你在漂流瓶里发布的「{case.title}」被社区举报,已被自动下架。\n"
+                    f"功能禁言解除时间:{until_text}\n"
+                    f"原因:{ban.reason}\n\n"
+                    f"如有异议,请通过本服务器既有的投诉渠道申诉。",
+                )
+            if result.should_escalate:
+                await self.notify_alert(
+                    guild_id,
+                    title="⚠️ 累犯升级",
+                    lines=[
+                        f"<@{case.author_id}> 在滚动窗口内的有效违规已达升级阈值,请风纪复核。",
+                        f"案卷:{case.case_id}",
+                    ],
+                    alert_key=f"escalate:{case.author_id}",
+                )
+        await self.notify_anomalies(guild_id, list(result.anomalies))
+
+    async def notify_manual_ban(self, guild_id: int, ban, actor_id: str, reason: str) -> None:
+        """手动封禁:静默留档 + 尝试 DM 被封者。"""
+        until_text = discord.utils.format_dt(ban.until, style="f")
+        await self.notify_audit(
+            guild_id,
+            title="🔨 风纪手动封禁",
+            lines=[
+                f"目标:<@{ban.user_id}>",
+                f"操作者:<@{actor_id}>",
+                f"到期:{until_text}",
+                f"理由:{reason}",
+            ],
+        )
+        await self.try_dm_user(
+            ban.user_id,
+            f"🚫 你在漂流瓶功能上已被风纪委员封禁。\n"
+            f"解除时间:{until_text}\n"
+            f"原因:{ban.reason}\n\n"
+            f"如有异议,请通过本服务器既有的投诉渠道申诉。",
+        )
+
+    async def notify_unban(
+        self, guild_id: int, target_user_id: str, actor_id: str, lifted
+    ) -> None:
+        """提前解封:静默留档 + 尝试 DM。lifted 为 None 表示本来就没封。"""
+        if lifted is None:
+            return
+        await self.notify_audit(
+            guild_id,
+            title="🔓 提前解封",
+            lines=[
+                f"目标:<@{target_user_id}>",
+                f"操作者:<@{actor_id}>",
+                "案卷污点保留(仅解除封禁)",
+            ],
+        )
+        await self.try_dm_user(
+            target_user_id,
+            "✅ 你在漂流瓶功能上的封禁已被提前解除,现在可以正常使用漂流瓶了。",
+        )
+
+    async def notify_revoke(self, guild_id: int, result, actor_id: str) -> None:
+        """误判撤销:静默留档 + DM 作者 + 对触发误报阈值的举报人推异常告警。"""
+        case = result.case
+        await self.notify_audit(
+            guild_id,
+            title="⚠️ 误判撤销",
+            lines=[
+                f"案卷:{case.case_id}",
+                f"作者:<@{case.author_id}>",
+                f"操作者:<@{actor_id}>",
+                f"连带解封:{'是' if result.lifted_ban is not None else '否'}",
+            ],
+            content_snapshot=case.content,
+            reporter_ids=[r.reporter_id for r in case.reporters],
+        )
+        if result.lifted_ban is not None:
+            await self.try_dm_user(
+                case.author_id,
+                "✅ 针对你的漂流瓶举报已被风纪撤销,封禁已解除,记录已清零。",
+            )
+        for mute in result.newly_muted:
+            await self.notify_alert(
+                guild_id,
+                title="⚠️ 举报人误报达阈值",
+                lines=[
+                    f"<@{mute.user_id}> {mute.reason}",
+                    f"恢复时间:{discord.utils.format_dt(mute.until, style='f')}",
+                ],
+                alert_key=f"false_report:{mute.user_id}",
+            )
 
     def _invalidate(self, guild_id: int) -> None:
         """toml 更新后清缓存,下次 service_for() 重新读盘。

@@ -26,11 +26,52 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import NoReturn, Optional
 
+from governance.activity import (
+    KIND_DM,
+    KIND_DRAW,
+    KIND_RELEASE,
+    KIND_REPORT,
+    ActivityDataManager,
+)
+from governance.ledger import (
+    SOURCE_AUTO_REPORT,
+    SOURCE_MANUAL,
+    BanRecord,
+    LedgerDataManager,
+    ReportMuteRecord,
+    ReportRecord,
+    ViolationCase,
+)
+from governance.policy import (
+    ActivitySnapshot,
+    AnomalyAlert,
+    EffectivePolicy,
+    UserGovernanceStatus,
+    compute_effective_policy,
+    compute_penalty_days,
+    compute_user_report_quota,
+    detect_anomalies,
+)
 from utility.base_data_manager import AsyncGuildDataManager
 from .bottle_config import MAX_DAYS, BottleConfig
-from .models import Bottle, GuildBottlePool
+from .models import Bottle, BottleReportRecord, GuildBottlePool
 
 logger = logging.getLogger(__name__)
+
+# 治理数据按 guild_id + scope 隔离;漂流瓶固定用这个 scope,
+# 未来许愿区接同一套基础设施时用 scope="wish"。
+GOVERNANCE_SCOPE = "bottle"
+
+# 手动封禁天数范围(面板弹窗与服务层共用同一个界,避免「能填但被拒」)。
+MANUAL_BAN_MIN_DAYS = 1
+MANUAL_BAN_MAX_DAYS = 365
+
+# 治理文案里的时间统一按中国社区时区渲染(与活跃度日桶口径一致)。
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _fmt_cn(dt: datetime) -> str:
+    return dt.astimezone(_CN_TZ).strftime("%Y-%m-%d %H:%M(UTC+8)")
 
 
 # 池子的**唯一**遍历顺序。凡是"遍历所有池子"的地方(list_bottles,以及经由它的
@@ -81,6 +122,22 @@ class BottleDataCorrupted(BottleError):
     """数据文件损坏 / 内存状态不一致。"""
 
 
+class UserBannedError(BottleError):
+    """用户处于功能禁言期,任何业务操作统一被拒。"""
+
+
+class MemberTooNewError(BottleError):
+    """入服天数不足(发瓶 / 举报门槛)。"""
+
+
+class QuotaExceededError(BottleError):
+    """触达动态额度上限(每日发瓶 / 在海数量 / 每日打捞)。"""
+
+
+class ReportNotAllowedError(BottleError):
+    """当前不允许举报(自举报 / 重复举报 / 举报权暂停 / 额度用尽)。"""
+
+
 # ============= 判定结论(私有) =============
 
 # `_check_*` 的结论。can_*(bool)与写操作(抛异常)共用同一份判定,
@@ -118,6 +175,74 @@ class RecycleResult:
     sunk: int       # 海里超期沉入 dormant 的数量
 
 
+@dataclass(frozen=True)
+class ReviveResult:
+    """一次 revive_all() 的结果。
+
+    激活受「单人同时在海上限」约束,可能只激活一部分 —— 剩下的仍在沉睡池,
+    调用方必须把 remaining_dormant 如实告诉用户,不能只报「已激活 N 个」。
+    """
+
+    revived: int
+    remaining_dormant: int
+
+
+@dataclass(frozen=True)
+class DrawResult:
+    """一次 draw_bottle() 的结果。
+
+    bottle 为 None 表示海里没有该用户能捞的瓶子(此时**不扣**打捞额度)。
+    drawable 是「除了刚捞到的这个,还能捞到几个」。
+    """
+
+    bottle: Bottle | None
+    drawable: int
+
+
+@dataclass(frozen=True)
+class ReportResult:
+    """一次 report_bottle() 的结果。
+
+    triggered_removal=True 时 case / ban 非空,由调用层负责:
+    DM 通知作者(**不含举报人 ID**)+ 推送静默留档 / 异常告警。
+    """
+
+    triggered_removal: bool
+    current_reports: int
+    threshold: int
+    bottle: Bottle
+    author_id: str
+    case: ViolationCase | None = None
+    ban: BanRecord | None = None
+    should_escalate: bool = False
+    anomalies: tuple[AnomalyAlert, ...] = ()
+
+
+@dataclass(frozen=True)
+class UserRecord:
+    """风纪面板「查用户记录」的数据。"""
+
+    user_id: str
+    ban: BanRecord | None
+    report_mute: ReportMuteRecord | None
+    cases: list[ViolationCase]
+    violation_count: int
+    false_report_count: int
+
+
+@dataclass(frozen=True)
+class RevokeResult:
+    """一次误判撤销的结果。
+
+    newly_muted 是本次因为误报达到阈值而被自动暂停举报权的举报人 ——
+    调用层据此推送异常告警。
+    """
+
+    case: ViolationCase
+    lifted_ban: BanRecord | None
+    newly_muted: list[ReportMuteRecord]
+
+
 # ============= DataManager =============
 
 class BottleDataManager(AsyncGuildDataManager[GuildBottlePool]):
@@ -138,8 +263,25 @@ class BottleDataManager(AsyncGuildDataManager[GuildBottlePool]):
     DATA_FILENAME = "bottle_data"
     GUILD_MODEL = GuildBottlePool
 
+    def __init__(self, data_dir: str | os.PathLike[str] | None = None, logger=None):
+        """data_dir 仅供测试注入临时目录;生产走默认的 data/。
+
+        传了 data_dir 就跳过基类构造里那次「读默认 data/ 目录」的加载 ——
+        测试不该去碰真实数据文件(哪怕只是只读)。
+        """
+        self._defer_initial_load = data_dir is not None
+        super().__init__(logger=logger)
+        if data_dir is not None:
+            self.file_path = os.path.join(str(data_dir), f"{self.DATA_FILENAME}.json")
+            os.makedirs(str(data_dir), exist_ok=True)
+            self.load_data()
+
     def load_data(self) -> None:
         """同步加载数据文件;任何读取 / 解析 / 校验失败都丢弃并记 error,不抛。"""
+        if getattr(self, "_defer_initial_load", False):
+            self._defer_initial_load = False
+            self.data = {}
+            return
         if not os.path.exists(self.file_path):
             self.data = {}
             return
@@ -171,10 +313,22 @@ class BottleDataManager(AsyncGuildDataManager[GuildBottlePool]):
 class BottleService:
     """单 guild 的 bottle 业务层。"""
 
-    def __init__(self, data_manager: BottleDataManager, guild_id: int, config: BottleConfig):
+    def __init__(
+        self,
+        data_manager: BottleDataManager,
+        guild_id: int,
+        config: BottleConfig,
+        *,
+        activity_manager: ActivityDataManager | None = None,
+        ledger_manager: LedgerDataManager | None = None,
+    ):
         self.data_manager = data_manager
         self.guild_id = guild_id
         self.config = config
+        self.scope = GOVERNANCE_SCOPE
+        # 治理数据管理器支持注入(测试用临时目录实例),默认走全局单例。
+        self.activity = activity_manager or ActivityDataManager.get_instance()
+        self.ledger = ledger_manager or LedgerDataManager.get_instance()
         # per-guild 实例级锁(BottleService 本身是 per-guild 实例)。
         # 基类的 ensure_guild / save_data 不加锁,所以写操作必须自己串行化。
         self._lock = asyncio.Lock()
@@ -222,17 +376,26 @@ class BottleService:
         pool: GuildBottlePool,
         exclude_author_id: str | None,
         exclude_ids: Collection[str] | None,
+        reported_by_id: str | None = None,
     ) -> list[Bottle]:
         """available 池里「捞得到」的候选(筛选逻辑的唯一实现)。
 
-        pick_random_available(抽一个)与 count_available_for(数几个)共用它 ——
-        「还能捞到几个」和「实际捞到的是不是这一批」必须是同一套判据,否则面板上
-        显示的数量会和真捞出来的结果对不上。
+        pick_random_available / draw_bottle(抽一个)与 count_available_for(数几个)
+        共用它 —— 「还能捞到几个」和「实际捞到的是不是这一批」必须是同一套判据,
+        否则面板上显示的数量会和真捞出来的结果对不上。
+
+        reported_by_id:该用户**已经举报过**的瓶子不再出现在他面前 ——
+        否则「我举报过的瓶子又被我捞到」会让人误以为举报没生效。
         """
         excluded = set(exclude_ids) if exclude_ids else set()
         return [
             b for b in pool.available
-            if b.author_id != exclude_author_id and b.id not in excluded
+            if b.author_id != exclude_author_id
+            and b.id not in excluded
+            and not (
+                reported_by_id is not None
+                and any(r.reporter_id == reported_by_id for r in b.reports)
+            )
         ]
 
     def _return_to_sea(self, bottle: Bottle) -> None:
@@ -249,6 +412,135 @@ class BottleService:
         bottle.claimed_at = None
         bottle.claim_expires_at = None
         bottle.submitted_at = None
+
+    # ----- 治理:禁言 / 门槛 / 动态额度 -----
+
+    @property
+    def _gov(self):
+        return self.config.governance
+
+    async def _record_activity(self, user_id: str, kind: str) -> None:
+        """记一次治理活跃度。
+
+        统计写盘失败只记日志、绝不回滚已经成功的业务操作 —— 瓶子已经发出去了,
+        因为计数没写上就把它撤回是本末倒置。
+        """
+        try:
+            await self.activity.record(
+                guild_id=self.guild_id,
+                scope=self.scope,
+                user_id=user_id,
+                kind=kind,
+                window_days=self._gov.activity_window_days,
+            )
+        except Exception:
+            logger.exception(
+                "guild %s 记录治理活跃度失败 kind=%s user=%s",
+                self.guild_id, kind, user_id,
+            )
+
+    async def _policy(self) -> tuple[ActivitySnapshot, EffectivePolicy]:
+        """当前活跃度快照 + 此刻生效的数值(公式引擎的唯一入口)。"""
+        pool = self._pool()
+        snapshot = await self.activity.snapshot(
+            guild_id=self.guild_id,
+            scope=self.scope,
+            pool_size=len(pool.available),
+            window_days=self._gov.activity_window_days,
+        )
+        effective = compute_effective_policy(
+            snapshot, self._gov.policy, max_held_hard_cap=self.config.max_held_per_user,
+        )
+        return snapshot, effective
+
+    async def get_policy_snapshot(self) -> tuple[ActivitySnapshot, EffectivePolicy]:
+        """对外暴露:全局政策快照(规则面板 / 测试用)。"""
+        return await self._policy()
+
+    async def get_ban(self, user_id: str) -> BanRecord | None:
+        """该用户当前生效的功能禁言(没有则 None)。"""
+        return await self.ledger.get_ban(
+            self.guild_id, self.scope, user_id,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+
+    async def _require_not_banned(self, user_id: str) -> None:
+        """功能禁言全局统一拦截(唯一实现,所有业务入口共用)。"""
+        ban = await self.get_ban(user_id)
+        if ban is None:
+            return
+        raise UserBannedError(
+            f"你在漂流瓶功能上已被禁言,解除时间:{_fmt_cn(ban.until)}。\n"
+            f"原因:{ban.reason}\n"
+            f"如有异议,请通过本服务器既有的投诉渠道申诉。"
+        )
+
+    def _require_member_days(self, user_id: str, member_joined_at: datetime | None) -> None:
+        """入服天数门槛。调用方没提供 joined_at 时不拦(拿不到数据不等于不合规)。"""
+        need = self._gov.min_member_days
+        if need <= 0 or member_joined_at is None:
+            return
+        days = (datetime.now(timezone.utc) - member_joined_at).days
+        if days < need:
+            raise MemberTooNewError(
+                f"你入服才 {max(days, 0)} 天,发瓶 / 举报需要入服满 {need} 天。"
+            )
+
+    async def _user_today_counts(self, user_id: str) -> dict[str, int]:
+        return await self.activity.user_today_counts(
+            guild_id=self.guild_id,
+            scope=self.scope,
+            user_id=user_id,
+            window_days=self._gov.activity_window_days,
+        )
+
+    async def _detect_anomalies(self) -> list[AnomalyAlert]:
+        snapshot, _ = await self._policy()
+        return detect_anomalies(snapshot, self._gov.policy)
+
+    async def get_user_status(
+        self, user_id: str, *, member_joined_at: datetime | None = None
+    ) -> UserGovernanceStatus:
+        """个人状态与剩余额度的**唯一数据源**(UI 不要自己再算一遍)。"""
+        now = datetime.now(timezone.utc)
+        pool = self._pool()
+        counts = await self._user_today_counts(user_id)
+        ban = await self.get_ban(user_id)
+        mute = await self.ledger.get_report_mute(
+            self.guild_id, self.scope, user_id,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+        member_days = None
+        if member_joined_at is not None:
+            member_days = max(0, (now - member_joined_at).days)
+        return UserGovernanceStatus(
+            user_id=user_id,
+            is_banned=ban is not None,
+            ban_until=ban.until if ban else None,
+            ban_reason=ban.reason if ban else None,
+            is_report_muted=mute is not None,
+            report_mute_until=mute.until if mute else None,
+            report_mute_reason=mute.reason if mute else None,
+            member_days=member_days,
+            releases_today=counts["releases"],
+            active_released=sum(1 for b in pool.available if b.author_id == user_id),
+            draws_today=counts["draws"],
+            held_count=sum(1 for b in pool.claimed if b.claimer_id == user_id),
+            reports_today=counts["reports"],
+            false_report_count=self.ledger.count_false_reports(
+                self.guild_id, self.scope, user_id,
+                now=now, window_days=self._gov.rolling_window_days,
+            ),
+            violation_count=self.ledger.count_active_violations(
+                self.guild_id, self.scope, user_id,
+                now=now, window_days=self._gov.rolling_window_days,
+            ),
+        )
+
+    async def record_dm(self, sender_id: str) -> list[AnomalyAlert]:
+        """记一次漂流瓶私信(**只计数,不存内容**),返回本次触发的宏观异常。"""
+        await self._record_activity(sender_id, KIND_DM)
+        return await self._detect_anomalies()
 
     # ----- 判定(唯一真相源) -----
 
@@ -407,6 +699,7 @@ class BottleService:
         title: str,
         content: str,
         claim_deadline_days: int,
+        member_joined_at: datetime | None = None,
     ) -> Bottle:
         """创建瓶子并放入 available 池子。
 
@@ -423,6 +716,25 @@ class BottleService:
         self._validate_days(claim_deadline_days, "claim_deadline_days")
 
         async with self._lock:
+            # 校验顺序:禁言 → 入服天数 → 今日发瓶额度 → 在海数量上限
+            await self._require_not_banned(author_id)
+            self._require_member_days(author_id, member_joined_at)
+
+            pool = self._pool()
+            _, effective = await self._policy()
+            counts = await self._user_today_counts(author_id)
+            if counts["releases"] >= effective.daily_release_limit:
+                raise QuotaExceededError(
+                    f"今天已经扔了 {counts['releases']} 个瓶子,"
+                    f"达到今日上限 {effective.daily_release_limit} 个,明天再来吧。"
+                )
+            mine = sum(1 for b in pool.available if b.author_id == author_id)
+            if mine >= effective.max_active_released:
+                raise QuotaExceededError(
+                    f"你同时在海里的瓶子已有 {mine} 个,"
+                    f"达到当前上限 {effective.max_active_released} 个。"
+                )
+
             now = datetime.now(timezone.utc)
             bottle = Bottle(
                 author_id=author_id,
@@ -432,9 +744,9 @@ class BottleService:
                 claim_expires_at=None,
                 claim_deadline_days=claim_deadline_days,
             )
-            pool = self._pool()
             pool.available.append(bottle)
             await self.data_manager.save_data()
+            await self._record_activity(author_id, KIND_RELEASE)
         logger.info(
             "guild %s 用户 %s 投放瓶子 %s title=%r claim_deadline=%dd",
             self.guild_id, author_id, bottle.id, title, claim_deadline_days,
@@ -448,6 +760,7 @@ class BottleService:
         *,
         exclude_author_id: str | None = None,
         exclude_ids: Collection[str] | None = None,
+        reported_by_id: str | None = None,
     ) -> Optional[Bottle]:
         """从 available 池子随机抽一个返回(不动池子,只让 UI DM 展示)。
 
@@ -461,10 +774,47 @@ class BottleService:
         """
         async with self._lock:
             pool = self._pool()
-            candidates = self._sea_candidates(pool, exclude_author_id, exclude_ids)
+            candidates = self._sea_candidates(
+                pool, exclude_author_id, exclude_ids, reported_by_id,
+            )
             if not candidates:
                 return None
             return random.choice(candidates).model_copy(deep=True)
+
+    async def draw_bottle(
+        self, *, user_id: str, exclude_ids: Collection[str] | None = None
+    ) -> DrawResult:
+        """打捞入口:禁言 → 今日打捞额度 → 抽瓶子(**抽到才扣额度**)。
+
+        海里没有该用户能捞的瓶子时返回 DrawResult(None, 0) 且**不扣额度** ——
+        「海里没瓶子」不是用户的错,不该吃掉他今天的打捞次数。
+
+        Raises:
+            UserBannedError: 处于功能禁言期。
+            QuotaExceededError: 今日打捞次数已达上限。
+        """
+        async with self._lock:
+            await self._require_not_banned(user_id)
+
+            pool = self._pool()
+            _, effective = await self._policy()
+            counts = await self._user_today_counts(user_id)
+            if counts["draws"] >= effective.daily_draw_limit:
+                raise QuotaExceededError(
+                    f"今天已经捞了 {counts['draws']} 次,"
+                    f"达到今日上限 {effective.daily_draw_limit} 次,明天再来吧。"
+                )
+
+            candidates = self._sea_candidates(
+                pool, user_id, exclude_ids, reported_by_id=user_id,
+            )
+            if not candidates:
+                return DrawResult(bottle=None, drawable=0)
+
+            bottle = random.choice(candidates)
+            drawable = sum(1 for c in candidates if c.id != bottle.id)
+            await self._record_activity(user_id, KIND_DRAW)
+            return DrawResult(bottle=bottle.model_copy(deep=True), drawable=drawable)
 
     # ----- 认领 -----
 
@@ -482,6 +832,7 @@ class BottleService:
             BottleDataCorrupted: claimed 池里存在 claimer_id / claim_expires_at 为 None 的瓶子。
         """
         async with self._lock:
+            await self._require_not_banned(claimer_id)
             pool = self._pool()
 
             # 1. 竞态检查:瓶子必须还在 available 池子
@@ -501,11 +852,15 @@ class BottleService:
             for b in pool.claimed:
                 self._require_claimed_fields(b)
 
-            # 4. 名额检查:该用户 claimed 池子的数量
+            # 4. 名额检查:该用户 claimed 池子的数量。
+            #    用动态上限 H_eff(<= max_held_per_user),只拦新认领,
+            #    绝不回收已经认领在手的瓶子。
+            _, effective = await self._policy()
             held = sum(1 for b in pool.claimed if b.claimer_id == claimer_id)
-            if held >= self.config.max_held_per_user:
+            if held >= effective.max_held_effective:
                 raise HeldLimitReached(
-                    f"你已持有 {held} 个瓶子,达到上限 {self.config.max_held_per_user}。"
+                    f"你已持有 {held} 个瓶子,达到当前上限 {effective.max_held_effective} 个"
+                    f"(配置硬上限 {self.config.max_held_per_user})。"
                 )
 
             # 5. 挪池子 + 写时间戳
@@ -540,6 +895,7 @@ class BottleService:
             BottleDataCorrupted: 目标瓶子的 claimer_id / claim_expires_at 为 None。
         """
         async with self._lock:
+            await self._require_not_banned(claimer_id)
             self._pool()
             verdict = self._check_submit(bottle_id, claimer_id)
             if not verdict.ok:
@@ -569,6 +925,7 @@ class BottleService:
             BottleDataCorrupted: 目标瓶子的 claimer_id / claim_expires_at 为 None。
         """
         async with self._lock:
+            await self._require_not_banned(author_id)
             self._pool()
             verdict = self._check_reject(bottle_id, author_id)
             if not verdict.ok:
@@ -605,6 +962,7 @@ class BottleService:
             BottleDataCorrupted: 目标瓶子的 claimer_id / claim_expires_at 为 None。
         """
         async with self._lock:
+            await self._require_not_banned(completer_id)
             pool = self._pool()
 
             verdict = self._check_complete(bottle_id, completer_id)
@@ -639,6 +997,7 @@ class BottleService:
             BottleDataCorrupted: 目标瓶子的 claimer_id / claim_expires_at 为 None。
         """
         async with self._lock:
+            await self._require_not_banned(claimer_id)
             pool = self._pool()
 
             verdict = self._check_abandon(bottle_id, claimer_id)
@@ -681,6 +1040,7 @@ class BottleService:
             PermissionDenied: 调用者不是作者。
         """
         async with self._lock:
+            await self._require_not_banned(author_id)
             pool = self._pool()
 
             verdict = self._check_withdraw(bottle_id, author_id)
@@ -703,7 +1063,13 @@ class BottleService:
 
     # ----- 手动过期(管理员) -----
 
-    async def expire_bottle(self, *, bottle_id: str, actor_is_admin: bool) -> Bottle:
+    async def expire_bottle(
+        self,
+        *,
+        bottle_id: str,
+        actor_is_admin: bool = False,
+        actor_is_moderator: bool = False,
+    ) -> Bottle:
         """管理员手动过期:从 available / claimed / completed / dormant 拿出,挪到 expired。
 
         actor_is_admin 必须由调用方显式传 True —— 这个参数存在的意义就是让"误调用"
@@ -717,8 +1083,8 @@ class BottleService:
             BottleNotFound: 除 expired 外的四个池子都找不到,且 expired 里也没有
                 (消息区分「不存在」与「已经在过期池里」)。
         """
-        if not actor_is_admin:
-            raise PermissionDenied("手动过期需要管理员权限。")
+        if not (actor_is_admin or actor_is_moderator):
+            raise PermissionDenied("手动下架需要管理员或风纪委员权限。")
 
         async with self._lock:
             pool = self._pool()
@@ -813,13 +1179,18 @@ class BottleService:
         *,
         exclude_author_id: str | None = None,
         exclude_ids: Collection[str] | None = None,
+        reported_by_id: str | None = None,
     ) -> int:
         """该用户此刻「还能捞到几个」(同步,无锁,与 get_counts 一致)。
 
         判据与 pick_random_available 共用 _sea_candidates —— 「可捞数量」的唯一
         真相源在这里,UI 层不要自己再算一遍(自己算必然和真捞的结果对不上)。
         """
-        return len(self._sea_candidates(self._pool(), exclude_author_id, exclude_ids))
+        return len(
+            self._sea_candidates(
+                self._pool(), exclude_author_id, exclude_ids, reported_by_id,
+            )
+        )
 
     def count_dormant(self, user_id: str) -> int:
         """该用户(author_id)沉在 dormant 池里的瓶子数量(同步,无锁)。"""
@@ -894,7 +1265,7 @@ class BottleService:
                 )
             return RecycleResult(reclaimed=reclaimed, sunk=sunk)
 
-    async def revive_all(self, *, author_id: str) -> int:
+    async def revive_all(self, *, author_id: str) -> ReviveResult:
         """把该许愿者的**所有** dormant 瓶子重新投放回海(dormant → available)。
 
         为什么必须重写 created_at:recycle_stale 的沉睡判据就是
@@ -906,25 +1277,346 @@ class BottleService:
         全程在实例级 asyncio.Lock 内完成「读 → 校验 → 写」+ save_data()。
         没有沉睡瓶子时返回 0,不抛异常、不写盘(避免每次点按钮都触发一次落盘)。
 
+        激活受「单人同时在海上限」约束:最多激活 slots 个(按 dormant_at 最早优先),
+        剩下的仍留在沉睡池;slots == 0 时抛 QuotaExceededError。
+
         Returns:
-            激活的瓶子数量(该用户没有沉睡瓶子时为 0)。
+            ReviveResult(revived=本次激活数量, remaining_dormant=仍沉睡的数量)。
         """
         async with self._lock:
+            await self._require_not_banned(author_id)
+
             pool = self._pool()
             mine = [b for b in pool.dormant if b.author_id == author_id]
             if not mine:
-                return 0
+                return ReviveResult(revived=0, remaining_dormant=0)
+
+            _, effective = await self._policy()
+            active = sum(1 for b in pool.available if b.author_id == author_id)
+            slots = max(0, effective.max_active_released - active)
+            if slots == 0:
+                raise QuotaExceededError(
+                    f"你同时在海里的瓶子已有 {active} 个,"
+                    f"达到当前上限 {effective.max_active_released} 个,"
+                    "没有空位再激活沉睡的瓶子了。"
+                )
+
+            # 按沉睡时间最早优先激活:老瓶子先回海,避免永远沉在底下。
+            mine.sort(key=lambda b: (b.dormant_at or b.created_at))
+            to_revive = mine[:slots]
+            remaining = len(mine) - len(to_revive)
+            revive_ids = {b.id for b in to_revive}
 
             now = datetime.now(timezone.utc)
-            pool.dormant = [b for b in pool.dormant if b.author_id != author_id]
-            for b in mine:
+            pool.dormant = [b for b in pool.dormant if b.id not in revive_ids]
+            for b in to_revive:
                 b.dormant_at = None
                 b.created_at = now
                 pool.available.append(b)
             await self.data_manager.save_data()
 
         logger.info(
-            "guild %s 用户 %s 重新投放 %d 个沉睡瓶子回海",
-            self.guild_id, author_id, len(mine),
+            "guild %s 用户 %s 重新投放 %d 个沉睡瓶子回海(仍有 %d 个沉睡)",
+            self.guild_id, author_id, len(to_revive), remaining,
         )
-        return len(mine)
+        return ReviveResult(revived=len(to_revive), remaining_dormant=remaining)
+
+    # ----- 社区举报 -----
+
+    async def report_bottle(
+        self,
+        *,
+        reporter_id: str,
+        bottle_id: str,
+        reason: str,
+        member_joined_at: datetime | None = None,
+    ) -> ReportResult:
+        """举报一个海里的瓶子;凑够 K 个**不同成员**的举报即自动下架 + 阶梯封禁。
+
+        举报人 ID 会写进案卷留档(仅风纪 / 管理员可见),**绝不进入给作者的文案**。
+
+        Raises:
+            UserBannedError: 举报者处于功能禁言期。
+            MemberTooNewError: 入服天数不足。
+            ReportNotAllowedError: 自举报 / 重复举报 / 举报权暂停 / 今日额度用尽。
+            BottleNotFound: 瓶子不在海里(已被认领 / 下架 / 根本不存在)。
+        """
+        now = datetime.now(timezone.utc)
+        async with self._lock:
+            await self._require_not_banned(reporter_id)
+            self._require_member_days(reporter_id, member_joined_at)
+
+            pool = self._pool()
+            idx = next(
+                (i for i, b in enumerate(pool.available) if b.id == bottle_id), None
+            )
+            if idx is None:
+                raise BottleNotFound(f"瓶子 {bottle_id} 不在海里,无法举报。")
+            bottle = pool.available[idx]
+
+            if bottle.author_id == reporter_id:
+                raise ReportNotAllowedError("不能举报自己发布的瓶子。")
+            if any(r.reporter_id == reporter_id for r in bottle.reports):
+                raise ReportNotAllowedError("你已经举报过这个瓶子了。")
+
+            _, effective = await self._policy()
+            mute = await self.ledger.get_report_mute(
+                self.guild_id, self.scope, reporter_id,
+                rolling_window_days=self._gov.rolling_window_days,
+            )
+            false_count = self.ledger.count_false_reports(
+                self.guild_id, self.scope, reporter_id,
+                now=now, window_days=self._gov.rolling_window_days,
+            )
+            personal_quota = compute_user_report_quota(
+                effective.daily_report_base_quota, false_count, mute is not None,
+            )
+            counts = await self._user_today_counts(reporter_id)
+            if counts["reports"] >= personal_quota:
+                if personal_quota <= 0:
+                    raise ReportNotAllowedError(
+                        "你的举报权当前不可用"
+                        + (f"(原因:{mute.reason})" if mute is not None else "(误报扣减)")
+                        + "。"
+                    )
+                raise ReportNotAllowedError(
+                    f"今天的举报额度用完了(个人上限 {personal_quota} 次,"
+                    f"已用 {counts['reports']} 次)。"
+                )
+
+            bottle.reports.append(
+                BottleReportRecord(
+                    reporter_id=reporter_id, reason=reason, reported_at=now,
+                )
+            )
+            await self._record_activity(reporter_id, KIND_REPORT)
+            current_reports = len(bottle.reports)
+
+            if current_reports < effective.report_threshold:
+                await self.data_manager.save_data()
+                anomalies = await self._detect_anomalies()
+                logger.info(
+                    "guild %s 用户 %s 举报瓶子 %s(%d/%d)",
+                    self.guild_id, reporter_id, bottle_id,
+                    current_reports, effective.report_threshold,
+                )
+                return ReportResult(
+                    triggered_removal=False,
+                    current_reports=current_reports,
+                    threshold=effective.report_threshold,
+                    bottle=bottle,
+                    author_id=bottle.author_id,
+                    anomalies=tuple(anomalies),
+                )
+
+            # ---- 凑够 K 票:下架 + 建案卷 + 阶梯封禁 ----
+            pool.available.pop(idx)
+            bottle.removed_by_report_at = now
+            pool.expired.append(bottle)
+
+            prior = self.ledger.count_active_violations(
+                self.guild_id, self.scope, bottle.author_id,
+                now=now, window_days=self._gov.rolling_window_days,
+            )
+            violation_count = prior + 1  # 含本次新触发的这一笔
+            penalty_days, should_escalate = compute_penalty_days(
+                violation_count, self._gov,
+            )
+            ban_until = now + timedelta(days=penalty_days)
+
+            case = await self.ledger.add_case(
+                self.guild_id, self.scope,
+                target_id=bottle.id,
+                author_id=bottle.author_id,
+                title=bottle.title,
+                content=bottle.content,
+                reporters=[
+                    ReportRecord(
+                        reporter_id=r.reporter_id,
+                        reason=r.reason,
+                        reported_at=r.reported_at,
+                    )
+                    for r in bottle.reports
+                ],
+                threshold_k=effective.report_threshold,
+                penalty_days=penalty_days,
+                ban_until=ban_until,
+                now=now,
+                rolling_window_days=self._gov.rolling_window_days,
+            )
+            # 封禁原因刻意**不含任何举报人信息** —— 这段文案会进作者的 DM。
+            ban = await self.ledger.set_ban(
+                self.guild_id, self.scope,
+                user_id=bottle.author_id,
+                until=ban_until,
+                reason=(
+                    f"你的漂流瓶「{bottle.title}」被 {current_reports} 位成员举报,"
+                    "已被社区举报机制自动下架"
+                ),
+                source=SOURCE_AUTO_REPORT,
+                case_id=case.case_id,
+                created_by="system",
+                now=now,
+                rolling_window_days=self._gov.rolling_window_days,
+            )
+            await self.data_manager.save_data()
+            anomalies = await self._detect_anomalies()
+            logger.warning(
+                "guild %s 瓶子 %s 被举报下架(作者 %s,第 %d 次违规,封禁 %d 天,案卷 %s)",
+                self.guild_id, bottle_id, bottle.author_id,
+                violation_count, penalty_days, case.case_id,
+            )
+            return ReportResult(
+                triggered_removal=True,
+                current_reports=current_reports,
+                threshold=effective.report_threshold,
+                bottle=bottle,
+                author_id=bottle.author_id,
+                case=case,
+                ban=ban,
+                should_escalate=should_escalate,
+                anomalies=tuple(anomalies),
+            )
+
+    # ----- 风纪管理与查询 -----
+
+    async def list_recent_cases(self, limit: int = 25) -> list[ViolationCase]:
+        """近期留档案卷(按时间倒序)。"""
+        return await self.ledger.list_cases(
+            self.guild_id, self.scope,
+            rolling_window_days=self._gov.rolling_window_days, limit=limit,
+        )
+
+    async def get_moderation_overview(self) -> dict[str, int]:
+        """风纪概况(生效封禁 / 举报冷却 / 留档案卷数量)。"""
+        return await self.ledger.overview(
+            self.guild_id, self.scope,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+
+    async def get_case(self, case_id: str) -> ViolationCase | None:
+        return await self.ledger.get_case(
+            self.guild_id, self.scope, case_id,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+
+    async def get_user_record(self, user_id: str) -> UserRecord:
+        """风纪面板「查用户记录」:封禁 / 举报冷却 / 近 rolling_window_days 天案卷。"""
+        now = datetime.now(timezone.utc)
+        ban = await self.get_ban(user_id)
+        mute = await self.ledger.get_report_mute(
+            self.guild_id, self.scope, user_id,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+        cases = [
+            c
+            for c in await self.ledger.list_cases(
+                self.guild_id, self.scope,
+                rolling_window_days=self._gov.rolling_window_days,
+            )
+            if c.author_id == user_id
+        ]
+        return UserRecord(
+            user_id=user_id,
+            ban=ban,
+            report_mute=mute,
+            cases=cases,
+            violation_count=self.ledger.count_active_violations(
+                self.guild_id, self.scope, user_id,
+                now=now, window_days=self._gov.rolling_window_days,
+            ),
+            false_report_count=self.ledger.count_false_reports(
+                self.guild_id, self.scope, user_id,
+                now=now, window_days=self._gov.rolling_window_days,
+            ),
+        )
+
+    async def manual_ban(
+        self, *, target_user_id: str, days: int, reason: str, actor_id: str
+    ) -> BanRecord:
+        """风纪手动封禁(不建案卷、不留举报人 ID)。"""
+        if isinstance(days, bool) or not isinstance(days, int):
+            raise InvalidBottleArgument(f"封禁天数必须是整数,收到 {days!r}。")
+        if not MANUAL_BAN_MIN_DAYS <= days <= MANUAL_BAN_MAX_DAYS:
+            raise InvalidBottleArgument(
+                f"封禁天数必须是 {MANUAL_BAN_MIN_DAYS} ~ {MANUAL_BAN_MAX_DAYS} 之间的整数,"
+                f"收到 {days}。"
+            )
+        now = datetime.now(timezone.utc)
+        return await self.ledger.set_ban(
+            self.guild_id, self.scope,
+            user_id=target_user_id,
+            until=now + timedelta(days=days),
+            reason=reason,
+            source=SOURCE_MANUAL,
+            case_id=None,
+            created_by=actor_id,
+            now=now,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+
+    async def unban_user(self, *, target_user_id: str) -> BanRecord | None:
+        """提前解封(**保留案卷污点**)。返回被解除的记录,本来就没封则 None。"""
+        return await self.ledger.lift_ban(
+            self.guild_id, self.scope, target_user_id,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+
+    async def revoke_case(
+        self, *, case_id: str, actor_id: str, as_false_positive: bool = True
+    ) -> RevokeResult | None:
+        """误判撤销:撤销污点 + 解除该案卷带来的封禁 + 举报人误报反噬。"""
+        now = datetime.now(timezone.utc)
+        outcome = await self.ledger.revoke_case(
+            self.guild_id, self.scope,
+            case_id=case_id,
+            actor_id=actor_id,
+            as_false_positive=as_false_positive,
+            now=now,
+            rolling_window_days=self._gov.rolling_window_days,
+        )
+        if outcome is None:
+            return None
+
+        newly_muted: list[ReportMuteRecord] = []
+        if as_false_positive:
+            newly_muted = await self.ledger.escalate_false_reporters(
+                self.guild_id, self.scope,
+                reporter_ids=[r.reporter_id for r in outcome.case.reporters],
+                threshold=self._gov.false_report_mute_threshold,
+                mute_days=self._gov.false_report_mute_days,
+                now=now,
+                rolling_window_days=self._gov.rolling_window_days,
+            )
+        logger.info(
+            "guild %s 风纪 %s 撤销案卷 %s(误判=%s,连带解封=%s,新增举报冷却=%d)",
+            self.guild_id, actor_id, case_id, as_false_positive,
+            outcome.lifted_ban is not None, len(newly_muted),
+        )
+        return RevokeResult(
+            case=outcome.case,
+            lifted_ban=outcome.lifted_ban,
+            newly_muted=newly_muted,
+        )
+
+    def search_bottles(
+        self, keyword: str = "", limit: int = 25
+    ) -> list[tuple[str, Bottle]]:
+        """按关键词搜**非 expired** 的瓶子(风纪下架用);留空则列最近的。
+
+        返回 [(pool_name, bottle), ...],按创建时间倒序。
+        """
+        needle = (keyword or "").strip().lower()
+        found = [
+            (pool_name, b)
+            for pool_name, b in self.list_bottles()
+            if pool_name != "expired"
+            and (
+                not needle
+                or needle in b.title.lower()
+                or needle in b.content.lower()
+                or needle in b.id.lower()
+            )
+        ]
+        found.sort(key=lambda item: item[1].created_at, reverse=True)
+        return found[:limit]

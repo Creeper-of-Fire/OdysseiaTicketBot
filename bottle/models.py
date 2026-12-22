@@ -37,7 +37,38 @@ _TIME_FIELDS = (
     "withdrawn_at",
     "claim_expires_at",
     "dormant_at",
+    "removed_by_report_at",
 )
+
+
+def _reject_naive_datetime(value: datetime | None, field_name: str) -> datetime | None:
+    """时间字段必须是 tz-aware。
+
+    naive 时间戳说明数据文件来自旧版本或被写坏 —— 这里明确报错,
+    不做"当作 UTC"的猜测兜底(那会掩盖数据问题)。
+    """
+    if value is not None and (value.tzinfo is None or value.tzinfo.utcoffset(value) is None):
+        raise ValueError(
+            f"时间字段 {field_name} 必须是 tz-aware datetime,"
+            f"收到 naive 时间戳 {value.isoformat()!r}。"
+        )
+    return value
+
+
+class BottleReportRecord(BaseModel):
+    """单条社区举报(挂在 Bottle 上,凑够阈值触发自动下架)。
+
+    reporter_id **只给风纪 / 管理员看**,绝不能出现在给被封禁者的任何文案里。
+    """
+
+    reporter_id: str
+    reason: str
+    reported_at: datetime
+
+    @field_validator("reported_at")
+    @classmethod
+    def _check_reported_at(cls, value: datetime) -> datetime:
+        return _reject_naive_datetime(value, "reported_at")
 
 
 class Bottle(BaseModel):
@@ -82,19 +113,20 @@ class Bottle(BaseModel):
     claim_deadline_days: int = Field(..., ge=1)
     previous_claimers: list[str] = Field(default_factory=list)
 
+    # ---- 社区举报(向后兼容:旧 bottle_data.json 没有这两个键) ----
+
+    # 该瓶子收到的全部举报。带 default_factory,旧数据反序列化不会整体失败。
+    reports: list[BottleReportRecord] = Field(default_factory=list)
+
+    # 被社区举报凑票自动下架的时间;None = 不是举报下架的。
+    # expired 池因此有 3 种来源:withdrawn_at 非空 = 许愿者撤回;
+    # removed_by_report_at 非空 = 社区举报下架;都为空 = 管理员 / 风纪手动过期。
+    removed_by_report_at: datetime | None = None
+
     @field_validator(*_TIME_FIELDS)
     @classmethod
-    def _reject_naive_datetime(cls, value: datetime | None) -> datetime | None:
-        """时间字段必须是 tz-aware。
-
-        naive 时间戳说明数据文件来自旧版本或被写坏 —— 这里明确报错,
-        不做"当作 UTC"的猜测兜底(那会掩盖数据问题)。
-        """
-        if value is not None and (value.tzinfo is None or value.tzinfo.utcoffset(value) is None):
-            raise ValueError(
-                f"时间字段必须是 tz-aware datetime,收到 naive 时间戳 {value.isoformat()!r}。"
-            )
-        return value
+    def _check_time_fields(cls, value: datetime | None) -> datetime | None:
+        return _reject_naive_datetime(value, "bottle time")
 
 
 class GuildBottlePool(BaseModel):
