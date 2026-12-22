@@ -1,7 +1,7 @@
 # requirements.txt
 
-# 核心 Discord 库
-discord.py
+# 核心 Discord 库（Modal 内嵌 ui.Label / ui.Select 需要 >=2.6）
+discord.py>=2.6.0
 
 # discord.py 的一个重要依赖，通常会自动安装，但明确列出是好习惯
 aiohttp

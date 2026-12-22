@@ -132,6 +132,7 @@ class GlobalConfig(BaseModel):
     """全局运行参数。"""
 
     archive_concurrent_limit: int = 2
+    scheduled_close_min_minutes: int = Field(default=30, ge=1, strict=True)
     media_budget_mb: int = 32
     single_image_max_mb: int = 0
 

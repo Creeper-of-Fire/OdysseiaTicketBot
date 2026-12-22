@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import discord
@@ -25,6 +26,7 @@ from complaint.ui.embeds import (
 )
 from complaint.ui.i18n import normalize_locale, t
 from complaint.ui.modals import ComplaintFormModal
+from complaint.ui.ticket_actions import open_resolution, open_schedule
 from utility.helpers import try_get_member
 from utility.message import send_message
 from utility.paginated_view import PaginatedView
@@ -298,6 +300,21 @@ class TypeSelectView(PaginatedView):
 
 # ===== 管理面板 =====
 
+@asynccontextmanager
+async def _manual_action(cog: ComplaintCog, interaction: discord.Interaction, locale: str):
+    """确认时再检查，避免旧面板和自动关闭同时操作同一工单。"""
+    manager = cog.channel_manager
+    lock = manager.ticket_lock(interaction.channel_id)
+    meta = manager.get_channel_meta(interaction.guild_id, interaction.channel_id)
+    if lock.locked() or (meta and meta.scheduled_close):
+        key = "schedule.busy" if lock.locked() else "schedule.cancel_first"
+        await interaction.response.send_message(t(locale, key), ephemeral=True)
+        yield False
+        return
+    async with lock:
+        yield True
+
+
 class ManagePanelView(discord.ui.View):
     """频道管理面板的持久化 View。"""
 
@@ -325,10 +342,25 @@ class ManagePanelView(discord.ui.View):
             self._btn_transfer,
         )
         self._add_button(
+            t(self.locale, "manage.resolution"),
+            discord.ButtonStyle.primary,
+            f"complaint:manage{suffix}_resolution",
+            self._btn_resolution,
+            row=1,
+        )
+        self._add_button(
+            t(self.locale, "manage.schedule"),
+            discord.ButtonStyle.secondary,
+            f"complaint:manage{suffix}_schedule",
+            self._btn_schedule,
+            row=1,
+        )
+        self._add_button(
             t(self.locale, "manage.close"),
             discord.ButtonStyle.danger,
             f"complaint:manage{suffix}_close",
             self._btn_close,
+            row=1,
         )
 
     def _add_button(
@@ -337,9 +369,10 @@ class ManagePanelView(discord.ui.View):
         style: discord.ButtonStyle,
         custom_id: str,
         callback,
+        row: int = 0,
     ) -> None:
         button = discord.ui.Button(
-            label=label, style=style, custom_id=custom_id, row=0,
+            label=label, style=style, custom_id=custom_id, row=row,
         )
         button.callback = callback
         self.add_item(button)
@@ -388,9 +421,21 @@ class ManagePanelView(discord.ui.View):
             )
             return
 
+        lock = self.cog.channel_manager.ticket_lock(interaction.channel.id)
+        if lock.locked() or meta.scheduled_close:
+            key = "schedule.busy" if lock.locked() else "schedule.cancel_first"
+            await interaction.response.send_message(t(self.locale, key), ephemeral=True)
+            return
+
         cfg = self.cog.get_config(interaction.guild.id)
         view = TransferTypeSelectView(self.cog, cfg, meta.type_id, interaction.guild)
         await view.start(interaction, ephemeral=True)
+
+    async def _btn_schedule(self, interaction: discord.Interaction):
+        await open_schedule(self.cog, interaction, self.locale)
+
+    async def _btn_resolution(self, interaction: discord.Interaction):
+        await open_resolution(self.cog, interaction, self.locale)
 
     async def _btn_close(self, interaction: discord.Interaction):
         if not interaction.channel or not isinstance(interaction.channel, discord.TextChannel):
@@ -418,6 +463,13 @@ class ManagePanelView(discord.ui.View):
                 t(self.locale, "manage.close_admin_only"), ephemeral=True,
             )
             return
+
+        lock = self.cog.channel_manager.ticket_lock(interaction.channel.id)
+        if lock.locked() or meta.scheduled_close:
+            key = "schedule.busy" if lock.locked() else "schedule.cancel_first"
+            await interaction.response.send_message(t(self.locale, key), ephemeral=True)
+            return
+
         await interaction.response.send_message(
             embed=build_archive_confirm_embed(
                 operator_mention=interaction.user.mention,
@@ -880,7 +932,6 @@ class TransferTypeSelectView(PaginatedView):
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)
             return
-        self._confirmed = True
 
         if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
             await interaction.response.edit_message(view=None)
@@ -902,6 +953,12 @@ class TransferTypeSelectView(PaginatedView):
             )
             return
 
+        async with _manual_action(self.cog, interaction, meta.locale) as allowed:
+            if allowed:
+                self._confirmed = True
+                await self._transfer(interaction, meta)
+
+    async def _transfer(self, interaction: discord.Interaction, meta):
         cfg = self.cog.get_config(interaction.guild.id)
         current_type = cfg.get_complaint_type(meta.type_id)
 
@@ -1131,9 +1188,13 @@ class ArchiveConfirmView(discord.ui.View):
             )
             return
 
+        async with _manual_action(self.cog, interaction, self.locale) as allowed:
+            if allowed:
+                await self._archive(interaction)
+
+    async def _archive(self, interaction: discord.Interaction):
         channel = interaction.channel
         meta = self.cog.channel_manager.get_channel_meta(interaction.guild.id, channel.id)
-
         await interaction.response.defer()
 
         # 归档要导出全部消息并上传归档文件，耗时较长。先给操作者一条临时消息
@@ -1146,29 +1207,9 @@ class ArchiveConfirmView(discord.ui.View):
             logger.warning("归档中提示消息发送失败 (guild=%s channel=%s)", interaction.guild.id, channel.id, exc_info=True)
 
         guild_id = interaction.guild.id
-        cfg = self.cog.get_config(guild_id)
-        tmpl = cfg.templates
-
-        type_config = cfg.get_complaint_type(meta.type_id) if meta else None
-        type_label = (
-            type_config.localized_label(self.locale)
-            if type_config
-            else tmpl.localized_unknown_type_label(self.locale)
-        )
-        type_emoji = type_config.emoji if type_config else tmpl.fallback_emoji
-        complainant_id = meta.complainant_id if meta else 0
-        ticket_number = parse_ticket_from_name(channel.name)
-
         try:
-            archive_url = await self.cog._get_archive_service(guild_id).generate_and_send_archive(
-                channel,
-                type_id=meta.type_id if meta else None,
-                type_label=type_label,
-                type_emoji=type_emoji,
-                complainant_id=complainant_id,
-                form_data=meta.form_data if meta else {},
-                ticket_number=ticket_number,
-                operator=interaction.user,
+            archive_url = await self.cog._get_archive_service(guild_id).archive_ticket(
+                channel, meta, interaction.user, self.locale,
             )
         except ArchivePermissionError as e:
             # 归档频道权限不足：明确指出缺哪些权限，便于管理员自助修复。
@@ -1297,6 +1338,11 @@ class DeleteConfirmView(discord.ui.View):
             )
             return
 
+        async with _manual_action(self.cog, interaction, self.locale) as allowed:
+            if allowed:
+                await self._countdown(interaction)
+
+    async def _countdown(self, interaction: discord.Interaction):
         self.remove_item(self._confirm_button)
         countdown = 5
         await interaction.response.edit_message(
@@ -1324,11 +1370,7 @@ class DeleteConfirmView(discord.ui.View):
         if self._cancelled.is_set():
             return
         try:
-            guild_id = self.channel.guild.id
-            channel_id = self.channel.id
-            await self.channel.delete(reason="投诉频道已归档 - 手动删除")
-            self.cog.channel_manager.remove_channel(guild_id, channel_id)
-            await self.cog.channel_manager.save_data()
+            await self.cog.delete_ticket(self.channel, reason="投诉频道已归档 - 手动删除")
         except Exception as e:
             logger.error("删除频道 %s 失败: %s", self.channel.id, e, exc_info=True)
             try:
