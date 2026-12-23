@@ -20,3 +20,11 @@ distro
 rich
 
 tomlkit
+
+# 漂流瓶语义密度加权:BGE-small-zh 的 ONNX 推理(不需要 torch,模型随镜像打包)
+onnxruntime
+# 锁 0.x:1.0 移除了 encode_batch / enable_truncation 等 API,变动太大且未验证
+tokenizers>=0.20,<1.0
+# 锁 1.x:numpy 2.5 的 wheel 要求 X86_V2(SSE4.2+),生产机是 QEMU 虚拟 CPU 只有 SSE2,
+# 装上会在 import 时直接 RuntimeError(实测已踩,靠 embedding 的 fail-open 才没把 bot 带崩)
+numpy<2

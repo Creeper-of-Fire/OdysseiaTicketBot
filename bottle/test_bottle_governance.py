@@ -14,6 +14,7 @@ import json
 import logging
 import tempfile
 import unittest
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,9 +25,11 @@ from pydantic import ValidationError
 
 from bottle.bottle_config import BottleConfig, BottleConfigError
 from bottle.models import Bottle
+from bottle.panel import DrawBottleView
 from bottle.service import (
     BottleDataManager,
     BottleService,
+    compute_densities,
     HeldLimitReached,
     MemberTooNewError,
     PermissionDenied,
@@ -897,6 +900,595 @@ class TestReviewRegressions(_BottleGovernanceTestBase):
         embed = interaction.response.edit_message.await_args.kwargs["embeds"][0]
         self.assertIn("15 人", embed.title)
         self.assertNotIn("<@10000>", embed.description)
+
+
+# ==================================================================
+# 六、语义密度加权 + 打捞行为统计
+# ==================================================================
+
+class TestSemanticWeighting(_BottleGovernanceTestBase):
+    """语义密度加权抽样 + exposures / skips / claims 三个计数。"""
+
+    # ---- 纯函数:密度计算 ----
+
+    def test_compute_densities_separates_similar_from_distinct(self):
+        """同类向量密度显著高于异类;N<=1 时全 0(单个瓶子没有「同类」,不该被降权)。
+
+        输入是已 L2 归一化的向量(余弦 = 点积),前三个互相高度相似、
+        后两个与所有向量正交。
+        """
+        vectors = [
+            [1.0, 0.0, 0.0],
+            [0.9, 0.436, 0.0],
+            [0.8, 0.6, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+        ]
+        dens = compute_densities(vectors, 0.5)
+        self.assertEqual(len(dens), 5)
+        self.assertGreater(min(dens[:3]), max(dens[3:]))
+        # v3 与所有向量正交 → 密度恒 0;v4 与 v2 余弦 0.6 > theta,故不是 0。
+        self.assertEqual(dens[3], 0.0)
+        self.assertEqual(compute_densities([[1.0, 0.0]], 0.5), [0.0])
+        self.assertEqual(compute_densities([], 0.5), [])
+
+    def test_compute_densities_identical_vectors_at_theta_zero(self):
+        """theta=0 时完全相同的向量互相满相似,密度 = (1-0)/2。"""
+        dens = compute_densities([[1.0, 0.0], [1.0, 0.0]], 0.0)
+        self.assertAlmostEqual(dens[0], 0.5)
+        self.assertAlmostEqual(dens[1], 0.5)
+
+    def test_compute_densities_theta_truncates_orthogonal(self):
+        """theta 高于所有相似度时密度全 0 —— 阈值截断是真的在起作用。"""
+        vectors = [[1.0, 0.0], [0.6, 0.8], [0.0, 1.0]]
+        self.assertEqual(compute_densities(vectors, 0.99), [0.0, 0.0, 0.0])
+
+    # ---- 向后兼容 ----
+
+    def test_old_json_without_new_fields_loads(self):
+        """旧 bottle_data.json 没有 exposures / skips / claims / density 也能加载。"""
+        old = {
+            str(GUILD_ID): {
+                "available": [
+                    {
+                        "id": "old-1",
+                        "author_id": "author",
+                        "title": "旧瓶子",
+                        "content": "旧内容",
+                        "claim_deadline_days": 7,
+                        "created_at": "2026-12-01T00:00:00+00:00",
+                    }
+                ]
+            }
+        }
+        (self.tmp / "bottle_data.json").write_text(json.dumps(old), encoding="utf-8")
+        dm = BottleDataManager(data_dir=self.tmp)
+        bottle = dm.ensure_guild(GUILD_ID).available[0]
+        self.assertEqual(bottle.exposures, 0)
+        self.assertEqual(bottle.skips, 0)
+        self.assertEqual(bottle.claims, 0)
+        self.assertEqual(bottle.density, 0.0)
+
+    def test_default_weighting_config(self):
+        """旧 3 字段 toml 无缝加载,weighting 走安全默认值。"""
+        cfg = BottleConfig.model_validate(_base_cfg())
+        self.assertTrue(cfg.weighting.enabled)
+        self.assertEqual(cfg.weighting.theta, 0.50)
+        self.assertEqual(cfg.weighting.alpha, 200.0)
+        self.assertEqual(cfg.weighting.floor, 0.05)
+
+    # ---- 权重 ----
+
+    async def test_density_zero_keeps_uniform_weight(self):
+        """没跑过 recompute_density 的池子权重恒 1 —— 行为与加权前完全一致。"""
+        svc = self.make_service()
+        await svc.release(author_id="a1", title="t", content="c", claim_deadline_days=7)
+        self.assertEqual(svc._weight_of(svc._pool().available[0]), 1.0)
+
+    async def test_weight_of_respects_floor(self):
+        """密度极大时权重被 floor 兜住,不会把瓶子彻底抽不到。"""
+        svc = self.make_service()
+        await svc.release(author_id="a1", title="t", content="c", claim_deadline_days=7)
+        bottle = svc._pool().available[0]
+        bottle.density = 10.0
+        # 1 / (1 + 200 * 10) = 0.0005 < floor 0.05
+        self.assertAlmostEqual(svc._weight_of(bottle), 0.05)
+
+    async def test_weight_of_disabled_returns_one(self):
+        svc = self.make_service(weighting={"enabled": False})
+        await svc.release(author_id="a1", title="t", content="c", claim_deadline_days=7)
+        bottle = svc._pool().available[0]
+        bottle.density = 10.0
+        self.assertEqual(svc._weight_of(bottle), 1.0)
+
+    # ---- 重算 ----
+
+    async def test_recompute_density_writes_back(self):
+        # 集成测试要真模型:项目 venv 没装 onnxruntime / 模型文件缺失时跳过,
+        # 不能因为环境不全让整个测试套件红。
+        from bottle.embedding import is_available
+        if not is_available():
+            self.skipTest("BGE 模型不可用(缺依赖或模型文件)")
+
+        svc = self.make_service()
+        for i in range(3):
+            await svc.release(
+                author_id=f"a{i}", title="求u妈妈收留", content="只吃pg不碰agy",
+                claim_deadline_days=7,
+            )
+        await svc.release(
+            author_id="a9", title="今天天气不错", content="随便写点什么",
+            claim_deadline_days=7,
+        )
+        # 只有 3 个变化:那个「今天天气不错」与谁都不相似(低于 theta),密度算出来
+        # 是 0,和默认值一样,不算变化 —— changed 统计的是「密度真的变了」的瓶子。
+        self.assertEqual(await svc.recompute_density(), 3)
+        dens = {b.title: b.density for b in svc._pool().available}
+        self.assertGreater(dens["求u妈妈收留"], dens["今天天气不错"])
+        self.assertEqual(dens["今天天气不错"], 0.0)
+
+    async def test_recompute_density_disabled_is_noop(self):
+        svc = self.make_service(weighting={"enabled": False})
+        await svc.release(author_id="a1", title="t", content="c", claim_deadline_days=7)
+        self.assertEqual(await svc.recompute_density(), 0)
+
+    # ---- 抽样 ----
+
+    async def test_weighted_draw_reduces_dense_bottle(self):
+        """统计:高密度瓶子的被抽概率显著低于均匀随机。
+
+        密度直接手写(不走 recompute)让断言完全可控。
+        理论值:0.109 / (0.109 + 5*0.549) ≈ 3.8%,均匀是 16.7%。
+        """
+        svc = self.make_service()
+        dense = await svc.release(
+            author_id="a1", title="求u妈妈收留", content="只吃pg不碰agy",
+            claim_deadline_days=7,
+        )
+        for i in range(5):
+            await svc.release(
+                author_id=f"a{i + 2}", title=f"随手{i}", content=f"今天天气不错{i}",
+                claim_deadline_days=7,
+            )
+        for b in svc._pool().available:
+            b.density = 0.0408 if b.id == dense.id else 0.0041
+
+        counts = Counter()
+        for _ in range(2000):
+            res = await svc.draw_bottle(user_id="reader")
+            counts[res.bottle.id] += 1
+        # 断言放宽到均匀的一半(8.3%),给随机性留足余量
+        self.assertLess(counts[dense.id] / 2000, 0.083)
+
+    async def test_weighted_draw_keeps_candidate_count(self):
+        """加权只改概率,不改候选集 —— drawable 必须与 count_available_for 同口径。"""
+        svc = self.make_service()
+        for i in range(4):
+            await svc.release(
+                author_id=f"a{i}", title=f"t{i}", content=f"c{i}", claim_deadline_days=7,
+            )
+        res = await svc.draw_bottle(user_id="reader")
+        self.assertEqual(
+            res.drawable,
+            svc.count_available_for(exclude_author_id="reader") - 1,
+        )
+
+    # ---- 计数 ----
+
+    async def test_draw_increments_exposures(self):
+        svc = self.make_service()
+        await svc.release(author_id="a1", title="t", content="c", claim_deadline_days=7)
+        await svc.draw_bottle(user_id="reader")
+        await svc.draw_bottle(user_id="reader")
+        self.assertEqual(svc._pool().available[0].exposures, 2)
+
+    async def test_inv_weight_accumulators_track_current_weight(self):
+        """逆权重累加器 = Σ 1/w;降权瓶子的等效曝光必须大于它的原始曝光。"""
+        svc = self.make_service()
+        bottle = await svc.release(
+            author_id="a1", title="t", content="c", claim_deadline_days=7,
+        )
+        pool = svc._pool()
+        pool.available[0].density = 0.0408  # 权重 ≈ 1/(1+200*0.0408) ≈ 0.109
+
+        await svc.draw_bottle(user_id="reader")
+        self.assertTrue(await svc.record_skip(bottle_id=bottle.id))
+
+        b = pool.available[0]
+        w = svc._weight_of(b)
+        self.assertEqual(b.exposures, 1)
+        self.assertEqual(b.skips, 1)
+        self.assertAlmostEqual(b.inv_weight_exposures, 1.0 / w)
+        self.assertAlmostEqual(b.inv_weight_skips, 1.0 / w)
+        # 去权重后等效曝光 > 原始曝光(被降权的瓶子在等权世界里本该被抽更多次)
+        self.assertGreater(b.inv_weight_exposures, b.exposures)
+        # 权重 1.0(未降权)时两者相等 —— 累加器不引入额外偏差
+        pool.available[0].density = 0.0
+        await svc.draw_bottle(user_id="reader")
+        self.assertAlmostEqual(pool.available[0].inv_weight_exposures, 1.0 / w + 1.0)
+
+    async def test_claim_increments_claims(self):
+        svc = self.make_service()
+        bottle = await svc.release(
+            author_id="a1", title="t", content="c", claim_deadline_days=7,
+        )
+        await svc.claim(claimer_id="reader", bottle_id=bottle.id)
+        self.assertEqual(svc._pool().claimed[0].claims, 1)
+
+    async def test_record_skip_counts_and_tolerates_missing(self):
+        svc = self.make_service()
+        bottle = await svc.release(
+            author_id="a1", title="t", content="c", claim_deadline_days=7,
+        )
+        self.assertTrue(await svc.record_skip(bottle_id=bottle.id))
+        self.assertEqual(svc._pool().available[0].skips, 1)
+        # 认领后不在海里 → False 且不抛(跳过已经发生,统计没记上不该让 UI 报错)
+        await svc.claim(claimer_id="reader", bottle_id=bottle.id)
+        self.assertFalse(await svc.record_skip(bottle_id=bottle.id))
+        self.assertEqual(svc._pool().claimed[0].skips, 1)
+
+# ==================================================================
+# 七、正向反应按钮(纯统计采集阶段)
+# ==================================================================
+
+
+class TestReactionConfig(_BottleGovernanceTestBase):
+    """配置层:[[reactions]] 默认值 / 边界校验 / 向后兼容。"""
+
+    def test_old_three_field_toml_gets_default_reactions(self):
+        """旧 3 字段 toml 无缝加载,自动拥有默认「💖 暖心」+「😂 欢乐」。"""
+        (self.tmp / f"bottle_{GUILD_ID}.toml").write_text(
+            "max_held_per_user = 3\n"
+            "claim_deadline_days_default = 7\n"
+            "sea_lifetime_days = 30\n",
+            encoding="utf-8",
+        )
+        manager = TomlConfigManager(
+            data_dir=self.tmp,
+            filename_pattern="bottle_{guild_id}.toml",
+            model_class=BottleConfig,
+            doc_path=self.tmp / "doc.md",
+        )
+        cfg = manager.load(GUILD_ID)
+        self.assertEqual(
+            [(r.key, r.label) for r in cfg.reactions],
+            [("warm", "💖 暖心"), ("funny", "😂 欢乐")],
+        )
+
+    def test_old_json_without_reaction_fields_loads(self):
+        """旧 bottle_data.json 没有 reactions / inv_weight_reactions → 空字典。"""
+        legacy = {
+            str(GUILD_ID): {
+                "available": [
+                    {
+                        "id": "22222222-2222-2222-2222-222222222222",
+                        "author_id": "u1",
+                        "title": "老瓶子",
+                        "content": "内容",
+                        "created_at": "2026-12-01T00:00:00+00:00",
+                        "claim_deadline_days": 7,
+                    }
+                ]
+            }
+        }
+        (self.tmp / "bottle_data.json").write_text(
+            json.dumps(legacy, ensure_ascii=False), encoding="utf-8",
+        )
+        bottle = self._new_managers()[0].ensure_guild(GUILD_ID).available[0]
+        self.assertEqual(bottle.reactions, {})
+        self.assertEqual(bottle.inv_weight_reactions, {})
+
+    def test_empty_reactions_means_disabled(self):
+        """reactions = [] 合法(表示关闭反应按钮)。"""
+        cfg = BottleConfig.model_validate(_base_cfg(reactions=[]))
+        self.assertEqual(cfg.reactions, [])
+
+    def test_custom_three_to_five_reactions_allowed(self):
+        for count in (3, 4, 5):
+            with self.subTest(count=count):
+                cfg = BottleConfig.model_validate(_base_cfg(reactions=[
+                    {"key": f"k{i}", "label": f"按钮 {i}"} for i in range(count)
+                ]))
+                self.assertEqual(len(cfg.reactions), count)
+
+    def test_more_than_five_reactions_rejected(self):
+        with self.assertRaises(ValidationError):
+            BottleConfig.model_validate(_base_cfg(reactions=[
+                {"key": f"k{i}", "label": f"按钮 {i}"} for i in range(6)
+            ]))
+
+    def test_duplicate_key_rejected(self):
+        with self.assertRaises(ValidationError):
+            BottleConfig.model_validate(_base_cfg(reactions=[
+                {"key": "warm", "label": "A"},
+                {"key": "warm", "label": "B"},
+            ]))
+
+    def test_invalid_key_rejected(self):
+        for bad in ("", "   ", "暖心", "warm key", "warm!", "a" * 33):
+            with self.subTest(key=bad):
+                with self.assertRaises(ValidationError):
+                    BottleConfig.model_validate(
+                        _base_cfg(reactions=[{"key": bad, "label": "L"}])
+                    )
+
+    def test_empty_or_overlong_label_rejected(self):
+        for bad in ("", "   ", "x" * 81):
+            with self.subTest(label=bad):
+                with self.assertRaises(ValidationError):
+                    BottleConfig.model_validate(
+                        _base_cfg(reactions=[{"key": "warm", "label": bad}])
+                    )
+
+
+class TestReactionRecording(_BottleGovernanceTestBase):
+    """业务层:record_reaction 口径 + record_skip 与正向反馈的联动。"""
+
+    async def test_record_reaction_dedupes_per_key(self):
+        svc = self.make_service()
+        bottle = await self._release(svc, "author")
+        target = svc._pool().available[0]
+        w = svc._weight_of(target)
+
+        self.assertTrue(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="warm"))
+        self.assertTrue(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u2", reaction_key="warm"))
+        # 同一用户重复点同一 key:幂等返回 False,逆权重不重复累加
+        self.assertFalse(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="warm"))
+
+        self.assertEqual(target.reactions["warm"], ["u1", "u2"])
+        self.assertAlmostEqual(target.inv_weight_reactions["warm"], 2.0 / w)
+
+    async def test_same_user_can_react_to_different_keys(self):
+        svc = self.make_service()
+        bottle = await self._release(svc, "author")
+        target = svc._pool().available[0]
+        w = svc._weight_of(target)
+
+        self.assertTrue(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="warm"))
+        self.assertTrue(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="funny"))
+
+        self.assertEqual(target.reactions, {"warm": ["u1"], "funny": ["u1"]})
+        self.assertAlmostEqual(target.inv_weight_reactions["warm"], 1.0 / w)
+        self.assertAlmostEqual(target.inv_weight_reactions["funny"], 1.0 / w)
+
+    async def test_inv_weight_reaction_uses_current_weight(self):
+        svc = self.make_service()
+        bottle = await self._release(svc, "author")
+        target = svc._pool().available[0]
+        target.density = 0.0408
+        w = svc._weight_of(target)
+        self.assertLess(w, 1.0)
+
+        self.assertTrue(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="warm"))
+        self.assertAlmostEqual(target.inv_weight_reactions["warm"], 1.0 / w)
+
+    async def test_record_reaction_rejects_unknown_key_self_and_missing_bottle(self):
+        svc = self.make_service()
+        bottle = await self._release(svc, "author")
+        target = svc._pool().available[0]
+
+        # 未配置的 key(配置热更新后旧视图上的按钮仍可能被点)→ False 不抛
+        self.assertFalse(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="not-configured"))
+        # 作者自点(防御性保护)
+        self.assertFalse(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="author", reaction_key="warm"))
+        self.assertEqual(target.reactions, {})
+        self.assertEqual(target.inv_weight_reactions, {})
+
+        # 瓶子已不在 available(被认领 / 撤回 / 下架)
+        await svc.claim(claimer_id="u1", bottle_id=bottle.id)
+        self.assertFalse(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u2", reaction_key="warm"))
+        self.assertEqual(svc._pool().claimed[0].reactions, {})
+
+    async def test_record_skip_ignores_user_who_already_reacted(self):
+        svc = self.make_service()
+        bottle = await self._release(svc, "author")
+        target = svc._pool().available[0]
+        w = svc._weight_of(target)
+
+        # 未表态用户:正常累加 skips / inv_weight_skips
+        self.assertTrue(await svc.record_skip(bottle_id=bottle.id, user_id="silent"))
+        self.assertEqual(target.skips, 1)
+        self.assertAlmostEqual(target.inv_weight_skips, 1.0 / w)
+
+        # 已对该瓶子点过任一正向反应的用户:不冲抵,直接返回 False
+        self.assertTrue(await svc.record_reaction(
+            bottle_id=bottle.id, user_id="fan", reaction_key="funny"))
+        self.assertFalse(await svc.record_skip(bottle_id=bottle.id, user_id="fan"))
+        self.assertEqual(target.skips, 1)
+        self.assertAlmostEqual(target.inv_weight_skips, 1.0 / w)
+
+        # 不传 user_id:保持旧行为
+        self.assertTrue(await svc.record_skip(bottle_id=bottle.id))
+        self.assertEqual(target.skips, 2)
+
+    async def test_weight_of_ignores_reactions(self):
+        """纯统计采集阶段:反应记录绝不影响抽样权重。"""
+        svc = self.make_service()
+        bottle = await self._release(svc, "author")
+        target = svc._pool().available[0]
+        before = svc._weight_of(target)
+
+        await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u1", reaction_key="warm")
+        await svc.record_reaction(
+            bottle_id=bottle.id, user_id="u2", reaction_key="funny")
+
+        self.assertEqual(svc._weight_of(target), before)
+        self.assertEqual(target.density, 0.0)
+
+
+class _FakeDrawCog:
+    """DrawBottleView 只用到 service_for,其余 cog 行为不在本组测试范围内。"""
+
+    def __init__(self, svc: BottleService):
+        self._svc = svc
+
+    def service_for(self, guild_id: int) -> BottleService:
+        return self._svc
+
+
+class _FakeResponse:
+    def __init__(self):
+        self._done = False
+        self.deferred = False
+        self.sent: list[str] = []
+
+    def is_done(self) -> bool:
+        return self._done
+
+    async def defer(self, **kwargs):
+        self._done = True
+        self.deferred = True
+
+    async def send_message(self, content=None, **kwargs):
+        self._done = True
+        self.sent.append(content)
+
+    async def edit_message(self, **kwargs):
+        self._done = True
+
+
+class _FakeInteraction:
+    def __init__(self, user_id: str):
+        # id 刻意保留字符串:UI 一律走 str(interaction.user.id),不要求是 snowflake
+        self.user = SimpleNamespace(id=user_id)
+        self.response = _FakeResponse()
+        self.edits: list[dict] = []
+
+    async def edit_original_response(self, **kwargs):
+        self.edits.append(kwargs)
+
+
+class TestDrawBottleViewReactions(_BottleGovernanceTestBase):
+    """UI 层:按钮排布 / 点击行为 / 状态联动。"""
+
+    async def _make_view(self, reactions=None):
+        overrides = {} if reactions is None else {"reactions": reactions}
+        svc = self.make_service(**overrides)
+        first = await self._release(svc, "a1", "瓶子一")
+        await self._release(svc, "a2", "瓶子二")
+        view = DrawBottleView(_FakeDrawCog(svc), GUILD_ID, first.id)
+        return svc, view, first
+
+    async def test_default_two_reactions_sit_in_first_row(self):
+        svc, view, _ = await self._make_view()
+        rows = view.to_components()
+        self.assertEqual([len(row["components"]) for row in rows], [5])
+        self.assertEqual(
+            [c["label"] for c in rows[0]["components"]],
+            ["🤝 认领", "🎣 再捞一个", "💖 暖心", "😂 欢乐", "🚩 举报"],
+        )
+        self.assertEqual(
+            [b.custom_id for b in view._reaction_buttons],
+            ["bottle:react:warm", "bottle:react:funny"],
+        )
+
+    async def test_lock_reported_disables_buttons_and_wraps_row(self):
+        svc, view, _ = await self._make_view()
+        view._lock_reported("reader")
+        self.assertTrue(view.claim.disabled)
+        self.assertTrue(view.report.disabled)
+        self.assertTrue(all(b.disabled for b in view._reaction_buttons))
+        self.assertFalse(view.redraw.disabled)
+        # 第一行满 5 个,「返回主界面」自动折到第二行 —— 不能因此抛异常
+        rows = view.to_components()
+        self.assertEqual([len(row["components"]) for row in rows], [5, 1])
+
+    async def test_three_reactions_go_to_second_row(self):
+        svc, view, _ = await self._make_view([
+            {"key": "warm", "label": "💖 暖心"},
+            {"key": "funny", "label": "😂 欢乐"},
+            {"key": "useful", "label": "🛠 实用"},
+        ])
+        rows = view.to_components()
+        self.assertEqual([len(row["components"]) for row in rows], [3, 3])
+        self.assertEqual(
+            [c["label"] for c in rows[0]["components"]],
+            ["🤝 认领", "🎣 再捞一个", "🚩 举报"],
+        )
+        self.assertEqual(
+            [c["label"] for c in rows[1]["components"]],
+            ["💖 暖心", "😂 欢乐", "🛠 实用"],
+        )
+
+    async def test_zero_reactions_keeps_three_fixed_buttons(self):
+        svc, view, _ = await self._make_view([])
+        rows = view.to_components()
+        self.assertEqual([len(row["components"]) for row in rows], [3])
+        self.assertEqual(
+            [c["label"] for c in rows[0]["components"]],
+            ["🤝 认领", "🎣 再捞一个", "🚩 举报"],
+        )
+        self.assertEqual(view._reaction_buttons, [])
+
+    async def test_reaction_click_records_and_advances_without_skip(self):
+        svc, view, first = await self._make_view()
+        # 模拟「按钮被置灰」的锁定态,验证翻页后恢复
+        view.claim.disabled = True
+        view.report.disabled = True
+        for button in view._reaction_buttons:
+            button.disabled = True
+
+        interaction = _FakeInteraction("reader")
+        await view._reaction_buttons[0].callback(interaction)
+
+        target = next(b for b in svc._pool().available if b.id == first.id)
+        self.assertEqual(target.reactions["warm"], ["reader"])
+        self.assertEqual(target.skips, 0)
+        self.assertEqual(target.inv_weight_skips, 0.0)
+        self.assertNotEqual(view.bottle_id, first.id)
+        self.assertIn(view.bottle_id, view.seen_ids)
+        self.assertFalse(view.claim.disabled)
+        self.assertFalse(view.report.disabled)
+        self.assertTrue(all(not b.disabled for b in view._reaction_buttons))
+        self.assertEqual(len(interaction.edits), 1)
+
+    async def test_redraw_click_records_skip_with_user_id(self):
+        svc, view, first = await self._make_view()
+        interaction = _FakeInteraction("reader")
+        await view.redraw.callback(interaction)
+
+        target = next(b for b in svc._pool().available if b.id == first.id)
+        self.assertEqual(target.skips, 1)
+        self.assertNotEqual(view.bottle_id, first.id)
+
+    async def test_redraw_after_reaction_does_not_count_skip(self):
+        """UI 必须把 user_id 传给 record_skip,否则这个保护形同虚设。"""
+        svc, view, first = await self._make_view()
+        await svc.record_reaction(
+            bottle_id=first.id, user_id="reader", reaction_key="warm")
+
+        interaction = _FakeInteraction("reader")
+        await view.redraw.callback(interaction)
+
+        target = next(b for b in svc._pool().available if b.id == first.id)
+        self.assertEqual(target.skips, 0)
+        self.assertNotEqual(view.bottle_id, first.id)
+
+    async def test_reaction_click_on_last_bottle_finishes_view(self):
+        svc = self.make_service()
+        only = await self._release(svc, "a1", "唯一的瓶子")
+        view = DrawBottleView(_FakeDrawCog(svc), GUILD_ID, only.id)
+
+        interaction = _FakeInteraction("reader")
+        await view._reaction_buttons[0].callback(interaction)
+
+        self.assertTrue(view._resolved)
+        back = [c for c in view.children if c.label == "◀ 返回主界面"]
+        self.assertEqual(len(back), 1)
+        self.assertFalse(back[0].disabled)
+        self.assertTrue(
+            all(c.disabled for c in view.children if c is not back[0])
+        )
 
 
 if __name__ == "__main__":

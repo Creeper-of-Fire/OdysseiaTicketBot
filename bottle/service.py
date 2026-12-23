@@ -54,6 +54,7 @@ from governance.policy import (
 )
 from utility.base_data_manager import AsyncGuildDataManager
 from .bottle_config import MAX_DAYS, BottleConfig
+from .embedding import embed_texts
 from .models import Bottle, BottleReportRecord, GuildBottlePool
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,35 @@ _EXPIRABLE_POOL_NAMES = tuple(name for name in _POOL_NAMES if name != "expired")
 # 许愿者可以撤回的池子(语义白名单,不是遍历):available / claimed / dormant
 # 的瓶子都还捏在许愿者手里;completed 已完成、expired 已撤回过,一律 _BAD_STATE。
 _WITHDRAWABLE_POOL_NAMES = ("available", "claimed", "dormant")
+
+
+# ============= 语义密度(纯函数,无 discord / 无 IO,可单测) =============
+
+
+def compute_densities(vectors: list[list[float]], theta: float) -> list[float]:
+    """对一组 **L2 归一化**向量算语义密度:Σ_j max(0, sim_ij - theta) / N。
+
+    密度同时含两个信息 ——「有多少邻居」和「邻居多像」,所以它天然处理
+    「同类被分成好几个小簇」的情况:不需要聚类、不需要 k、不需要阈值判定,
+    只要簇内相似,密度就高。
+
+    输入必须已经 L2 归一化(embed_texts 保证),这样余弦 = 点积。
+    用 numpy 矩阵乘法而不是纯 Python 双重循环:203 瓶 × 512 维在纯 Python 下
+    要几秒,矩阵乘法是毫秒级;池子涨到千级时差距会拉到一个数量级以上。
+
+    N <= 1 时全 0(单个瓶子没有「同类」可言,不该被降权)。
+    """
+    n = len(vectors)
+    if n <= 1:
+        return [0.0] * n
+
+    import numpy as np
+
+    matrix = np.asarray(vectors, dtype=np.float32)
+    sim = matrix @ matrix.T
+    np.fill_diagonal(sim, 0.0)
+    excess = np.clip(sim - theta, 0.0, None)
+    return (excess.sum(axis=1) / n).tolist()
 
 
 # ============= 错误类型 =============
@@ -397,6 +427,17 @@ class BottleService:
                 and any(r.reporter_id == reported_by_id for r in b.reports)
             )
         ]
+
+    def _weight_of(self, bottle: Bottle) -> float:
+        """打捞抽样权重:w = max(1 / (1 + alpha * density), floor)。
+
+        density = 0(旧数据 / 刚发布 / 权重关闭)时 w = 1,等价于均匀随机,
+        所以没跑过 recompute_density 的池子行为和加权前完全一致。
+        """
+        cfg = self.config.weighting
+        if not cfg.enabled:
+            return 1.0
+        return max(1.0 / (1.0 + cfg.alpha * bottle.density), cfg.floor)
 
     def _return_to_sea(self, bottle: Bottle) -> None:
         """把 claimed 池里的瓶子放回海里,保留认领历史。
@@ -771,6 +812,9 @@ class BottleService:
         因此看不到后续写操作的中间态。捞不到符合条件的瓶子时返回 None。
 
         多个用户可以同时被打捞到同一个瓶子——只有 claim() 才挪池子,做竞态检查。
+
+        抽样口径与 draw_bottle 一致(共用 _weight_of),但**不记 exposures**:
+        本方法当前只有测试调用,不是真实打捞入口,不该污染曝光统计。
         """
         async with self._lock:
             pool = self._pool()
@@ -779,7 +823,9 @@ class BottleService:
             )
             if not candidates:
                 return None
-            return random.choice(candidates).model_copy(deep=True)
+            weights = [self._weight_of(c) for c in candidates]
+            picked = random.choices(candidates, weights=weights, k=1)[0]
+            return picked.model_copy(deep=True)
 
     async def draw_bottle(
         self, *, user_id: str, exclude_ids: Collection[str] | None = None
@@ -788,6 +834,13 @@ class BottleService:
 
         海里没有该用户能捞的瓶子时返回 DrawResult(None, 0) 且不记活跃度。
         「据为己有」的限制在 claim() 的动态持有上限,不卡浏览海里全部瓶子的体验。
+
+        抽样按语义密度加权(见 _weight_of),候选集本身不变 —— 所以
+        drawable(还能捞几个)不受加权影响,口径与 count_available_for 一致。
+
+        抽中后 exposures +1 并落盘:这是「瓶子被怎么对待」的唯一真相源,
+        曝光 / 跳过 / 认领三个计数缺一不可(没有分母,skip 率无从算起)。
+        save_data 有 3 秒节流,不会每次打捞都写磁盘。
 
         Raises:
             UserBannedError: 处于功能禁言期。
@@ -802,10 +855,125 @@ class BottleService:
             if not candidates:
                 return DrawResult(bottle=None, drawable=0)
 
-            bottle = random.choice(candidates)
+            weights = [self._weight_of(c) for c in candidates]
+            bottle = random.choices(candidates, weights=weights, k=1)[0]
+            bottle.exposures += 1
+            # 逆权重累加:还原成「所有瓶子等权」时的等效曝光(分析用,见 models 注释)
+            bottle.inv_weight_exposures += 1.0 / self._weight_of(bottle)
             drawable = sum(1 for c in candidates if c.id != bottle.id)
+            await self.data_manager.save_data()
             await self._record_activity(user_id, KIND_DRAW)
             return DrawResult(bottle=bottle.model_copy(deep=True), drawable=drawable)
+
+    async def record_reaction(
+        self, *, bottle_id: str, user_id: str, reaction_key: str
+    ) -> bool:
+        """记一次正向反应(打捞卡片上的反应按钮)。返回是否记上了。
+
+        纯统计采集阶段:只记录,**不改抽样权重**(_weight_of 不读 reactions)。
+
+        以下情况一律返回 False 且**不抛异常**:
+        - reaction_key 不在当前 toml 配置的 reactions 里(配置热更新后旧视图上的
+          按钮仍可能被点,抛错等于让用户吃一个内部错误);
+        - 瓶子已不在海里(被认领 / 撤回 / 下架),口径同 record_skip;
+        - 作者给自己点(防御性保护:打捞本来就不该抽到自己的瓶子);
+        - 该用户已经点过同一个 key(幂等:不重复累加逆权重,也不触发写盘)。
+
+        同一个用户点不同 key 会分别记录 —— 各 key 独立去重。
+        """
+        allowed = {cfg.key for cfg in self.config.reactions}
+        if reaction_key not in allowed:
+            return False
+
+        async with self._lock:
+            for bottle in self._pool().available:
+                if bottle.id != bottle_id:
+                    continue
+                if bottle.author_id == user_id:
+                    return False
+                users = bottle.reactions.setdefault(reaction_key, [])
+                if user_id in users:
+                    return False
+                users.append(user_id)
+                bottle.inv_weight_reactions[reaction_key] = (
+                    bottle.inv_weight_reactions.get(reaction_key, 0.0)
+                    + 1.0 / self._weight_of(bottle)
+                )
+                await self.data_manager.save_data()
+                return True
+        return False
+
+    async def record_skip(self, *, bottle_id: str, user_id: str | None = None) -> bool:
+        """记一次「明确跳过」(UI 的「再捞一个」按钮)。返回是否记上了。
+
+        只有「再捞一个」算 skip ——「返回主界面」和超时未操作的语义太脏
+        (可能只是去吃饭了),记进来只会污染 skip 率。
+
+        瓶子已不在海里(被别人认领 / 撤回 / 过期)时返回 False,**不抛异常**:
+        跳过是一个已经发生的用户行为,统计没记上不该让 UI 报错。
+
+        逆权重用**当前**权重(简化版):skip 跟曝光之间隔不了多久,跨不过一次
+        15 分钟的权重重算,误差可以忽略;要精确就得把曝光时的权重存进 view 再传回来。
+
+        user_id 可选(向后兼容现有调用方 / 测试):传了就先看该用户是否已经对
+        这个瓶子点过任意正向反应 —— 点过就不算 skip,直接返回 False,免得热心
+        用户重逢已点赞的瓶子时点「再捞一个」把自己的正向反馈冲抵掉。
+        """
+        async with self._lock:
+            for bottle in self._pool().available:
+                if bottle.id == bottle_id:
+                    if user_id is not None and any(
+                        user_id in users for users in bottle.reactions.values()
+                    ):
+                        return False
+                    bottle.skips += 1
+                    bottle.inv_weight_skips += 1.0 / self._weight_of(bottle)
+                    await self.data_manager.save_data()
+                    return True
+        return False
+
+    async def recompute_density(self) -> int:
+        """重算海里全部瓶子的语义密度并写回,返回密度发生变化的瓶子数。
+
+        三段式:锁内快照 → 锁外计算 → 锁内写回。embedding 推理 + 相似度矩阵
+        都必须放锁外(那会把打捞 / 认领全卡住)。
+
+        权重关闭时直接返回 0,不做任何计算和写盘。
+        embedding 模型不可用时同样返回 0,**保持原有密度不变** —— 宁可沿用
+        上一轮的权重,也不要因为一次加载失败把全部密度清零(那等于突然关掉
+        加权,而且没人会知道)。embed_texts 内部已经记过 error 日志。
+        """
+        cfg = self.config.weighting
+        if not cfg.enabled:
+            return 0
+
+        async with self._lock:
+            snapshot = [
+                (b.id, f"{b.title} {b.content}") for b in self._pool().available
+            ]
+        if len(snapshot) <= 1:
+            return 0
+
+        vectors = await asyncio.to_thread(
+            embed_texts, [text for _, text in snapshot],
+        )
+        if vectors is None:
+            return 0
+        densities = await asyncio.to_thread(compute_densities, vectors, cfg.theta)
+        index = {bid: i for i, (bid, _) in enumerate(snapshot)}
+
+        changed = 0
+        async with self._lock:
+            for bottle in self._pool().available:
+                i = index.get(bottle.id)
+                if i is None:
+                    continue
+                if abs(bottle.density - densities[i]) > 1e-9:
+                    bottle.density = densities[i]
+                    changed += 1
+            if changed:
+                await self.data_manager.save_data()
+        return changed
 
     # ----- 认领 -----
 
@@ -857,6 +1025,9 @@ class BottleService:
             # 5. 挪池子 + 写时间戳
             now = datetime.now(timezone.utc)
             pool.available.pop(idx)
+            # 累计认领次数(回海后再认领会累加)—— 与 exposures / skips 一起
+            # 构成「瓶子被怎么对待」的三元组,认领率 / skip 率都从这里算。
+            bottle.claims += 1
             bottle.claimer_id = claimer_id
             bottle.claimed_at = now
             bottle.claim_expires_at = now + timedelta(days=bottle.claim_deadline_days)

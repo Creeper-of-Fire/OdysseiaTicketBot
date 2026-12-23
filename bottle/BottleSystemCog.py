@@ -448,22 +448,28 @@ class BottleSystemCog(FeatureCog):
 
         if not self.recycle_loop.is_running():
             self.recycle_loop.start()
+        if not self.density_loop.is_running():
+            self.density_loop.start()
 
     async def cog_unload(self):
-        loop = self.recycle_loop
-        if loop.is_running():
+        for name, loop in (
+            ("recycle_loop", self.recycle_loop),
+            ("density_loop", self.density_loop),
+        ):
+            if not loop.is_running():
+                continue
             loop.cancel()
-        # discord.py 2.7.1 的 tasks.Loop 没有 __await__,直接 `await loop` 会抛
-        # TypeError;要等真正收尾只能 await 底层的 asyncio.Task。
-        task = loop._task
-        if task is None or task.done():
-            return
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass  # cancel 之后的正常收尾
-        except Exception:
-            self.logger.exception("recycle_loop 停止时出错")
+            # discord.py 2.7.1 的 tasks.Loop 没有 __await__,直接 `await loop` 会抛
+            # TypeError;要等真正收尾只能 await 底层的 asyncio.Task。
+            task = loop._task
+            if task is None or task.done():
+                continue
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass  # cancel 之后的正常收尾
+            except Exception:
+                self.logger.exception("%s 停止时出错", name)
 
     @tasks.loop(seconds=60)
     async def recycle_loop(self):
@@ -501,6 +507,42 @@ class BottleSystemCog(FeatureCog):
 
     @recycle_loop.before_loop
     async def before_recycle_loop(self):
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(minutes=15)
+    async def density_loop(self):
+        """每 15 分钟重算各 guild 海里瓶子的语义密度(加权抽样用)。
+
+        间隔固定 15 分钟、不做成配置:池子构成变化没那么快,而计算是 O(N²)
+        的纯 Python —— 当前 203 瓶约 1-2 秒,涨到千级会跑几十秒,再频繁就
+        得不偿失。真要调频率,改这里而不是加一个 admin 永远用不上的旋钮。
+
+        某个 guild 失败只跳过本轮,不影响其他 guild。
+        """
+        for guild_id in sorted(config.GUILD_IDS):
+            if guild_id in self._unconfigured_guilds:
+                continue
+            try:
+                svc = self.service_for(guild_id)
+            except BottleConfigError:
+                # recycle_loop 已经记过「未配置」日志,这里不重复刷屏。
+                continue
+            if not svc.config.weighting.enabled:
+                continue
+            try:
+                changed = await svc.recompute_density()
+            except Exception:
+                self.logger.exception(
+                    "guild %s 密度重算失败(ERROR:该 guild 本轮暂时跳过)", guild_id,
+                )
+                continue
+            if changed:
+                self.logger.info(
+                    "guild %s 密度重算: %d 个瓶子密度变化", guild_id, changed,
+                )
+
+    @density_loop.before_loop
+    async def before_density_loop(self):
         await self.bot.wait_until_ready()
 
     # ----- slash commands -----

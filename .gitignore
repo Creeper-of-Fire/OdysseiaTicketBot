@@ -5,3 +5,5 @@ __pycache__/
 .env
 deploy.env
 data/
+# BGE embedding 模型文件(22.9MB 二进制,打进镜像但不进 git;deploy 打包会带上)
+models/

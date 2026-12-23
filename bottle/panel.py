@@ -1556,7 +1556,10 @@ class PublishConfirmView(ui.View):
 # ============= 打捞 View(认领 / 再捞一个 / 举报) =============
 
 class DrawBottleView(ui.View):
-    """打捞到的瓶子 ephemeral view:认领 / 再捞一个 / 举报。
+    """打捞到的瓶子 ephemeral view:认领 / 再捞一个 / (反应按钮) / 举报。
+
+    反应按钮是纯统计采集:点了只记一次正向反应(**不记 skip**),然后自动翻到
+    下一个瓶子 —— 与「再捞一个」共用 _advance_to_next,行为口径完全一致。
     """
 
     def __init__(self, cog: "BottleSystemCog", guild_id: int, bottle_id: str):
@@ -1568,6 +1571,60 @@ class DrawBottleView(ui.View):
         self._resolved = False  # view 已终结:认领完成 / 海里空了 / 出错
         self._reported = False  # 当前瓶子已被举报
         self.message: Optional[discord.Message] = None
+
+        # 反应按钮:配置缺失 / 非法时兜底为空列表(退回三个固定按钮),
+        # 绝不能因为读配置失败让整张打捞卡片构造不出来。
+        try:
+            reactions = list(cog.service_for(guild_id).config.reactions)
+        except Exception:
+            logger.warning(
+                "读取漂流瓶反应按钮配置失败 guild=%s,本次打捞卡片不带反应按钮",
+                guild_id, exc_info=True,
+            )
+            reactions = []
+
+        # 按钮**必须**在 __init__ 里按视觉顺序 add_item:@ui.button 装饰器按钮在
+        # __init__ 之前就注册好了,之后 add_item 的按钮只会排到「🚩 举报」后面。
+        # 1~2 个反应按钮 → 并排在第一行「再捞一个」旁;3~5 个 → 独占第二行。
+        reaction_row = 0 if len(reactions) <= 2 else 1
+
+        self.claim = ui.Button(
+            label="🤝 认领", style=discord.ButtonStyle.success, row=0,
+        )
+        self.claim.callback = self._on_claim
+        self.add_item(self.claim)
+
+        self.redraw = ui.Button(
+            label="🎣 再捞一个", style=discord.ButtonStyle.primary, row=0,
+        )
+        self.redraw.callback = self._on_redraw
+        self.add_item(self.redraw)
+
+        self._reaction_buttons: list[ui.Button] = []
+        for cfg in reactions:
+            button = ui.Button(
+                label=cfg.label,
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"bottle:react:{cfg.key}",
+                row=reaction_row,
+            )
+            button.callback = self._make_reaction_callback(cfg.key)
+            self._reaction_buttons.append(button)
+            self.add_item(button)
+
+        self.report = ui.Button(
+            label="🚩 举报", style=discord.ButtonStyle.danger, row=0,
+        )
+        self.report.callback = self._on_report
+        self.add_item(self.report)
+
+    def _make_reaction_callback(self, reaction_key: str):
+        """给单个反应按钮造 callback(闭包捕获 key;discord.py 只传 interaction)。"""
+
+        async def _callback(interaction: discord.Interaction) -> None:
+            await self._on_react(interaction, reaction_key)
+
+        return _callback
 
     def _disable(self):
         for child in self.children:
@@ -1590,11 +1647,12 @@ class DrawBottleView(ui.View):
         """举报成功:锁定当前瓶子,保留「再捞一个」+「返回主界面」。"""
         self.claim.disabled = True
         self.report.disabled = True
+        for button in self._reaction_buttons:
+            button.disabled = True
         self._reported = True
         _add_back_button(self, self.cog, self.guild_id, user_id)
 
-    @ui.button(label="🤝 认领", style=discord.ButtonStyle.success)
-    async def claim(self, interaction: discord.Interaction, _: ui.Button):
+    async def _on_claim(self, interaction: discord.Interaction) -> None:
         if self._resolved or self._reported:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
@@ -1630,22 +1688,24 @@ class DrawBottleView(ui.View):
             view=self,
         )
 
-    @ui.button(label="🎣 再捞一个", style=discord.ButtonStyle.primary)
-    async def redraw(self, interaction: discord.Interaction, _: ui.Button):
+    async def _on_redraw(self, interaction: discord.Interaction) -> None:
+        """「🎣 再捞一个」:记 skip(带 user_id)→ 翻到下一个瓶子。"""
         if self._resolved:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
         await interaction.response.defer()
+        user_id = str(interaction.user.id)
         try:
             svc = self.cog.service_for(self.guild_id)
-            # 口径统一在 service:排除自己的 + 本轮已看过的 + 自己举报过的;
-            # 抽看 / 再捞一个不限次数,只记活跃度。
-            result = await svc.draw_bottle(
-                user_id=str(interaction.user.id), exclude_ids=self.seen_ids,
-            )
+            # 用户明确跳过当前瓶子:「再捞一个」是唯一干净的 skip 信号
+            # (「返回主界面」和超时未操作的语义太脏,不记)。
+            # 带 user_id:已经对该瓶子点过正向反应的用户不算 skip(判定在 service),
+            # 免得热心用户重逢已点赞的瓶子时点「再捞一个」把正向反馈冲抵掉。
+            # 记不上(瓶子已被别人认领走 / 已点过反应)不算错,绝不能因此阻断 redraw。
+            await svc.record_skip(bottle_id=self.bottle_id, user_id=user_id)
         except Exception as e:
             # 出错也是终结态:留在一个只有「再捞一个」的半死视图上没意义。
-            self._finish(str(interaction.user.id))
+            self._finish(user_id)
             await interaction.edit_original_response(
                 embed=discord.Embed(
                     title="❌ 再捞一个失败",
@@ -1658,8 +1718,73 @@ class DrawBottleView(ui.View):
             )
             return
 
+        await self._advance_to_next(interaction, svc)
+
+    async def _on_react(
+        self, interaction: discord.Interaction, reaction_key: str
+    ) -> None:
+        """反应按钮:只记正向反应(**绝不记 skip**)→ 自动翻到下一个瓶子。"""
+        if self._resolved or self._reported:
+            await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        user_id = str(interaction.user.id)
+        try:
+            svc = self.cog.service_for(self.guild_id)
+            # 记不上(未配置的 key / 瓶子已被认领 / 作者自点 / 重复点)都不是错误,
+            # service 一律返回 False —— 纯统计采集不该因为没记上就阻断翻页。
+            await svc.record_reaction(
+                bottle_id=self.bottle_id,
+                user_id=user_id,
+                reaction_key=reaction_key,
+            )
+        except Exception as e:
+            self._finish(user_id)
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="❌ 记录反馈失败",
+                    description=error_feedback(
+                        e,
+                        f"记录漂流瓶反应失败 guild={self.guild_id} key={reaction_key}",
+                    ),
+                    color=discord.Color.red(),
+                ),
+                view=self,
+            )
+            return
+
+        await self._advance_to_next(interaction, svc)
+
+    async def _advance_to_next(
+        self, interaction: discord.Interaction, svc
+    ) -> None:
+        """抽下一个瓶子并刷新当前消息(「再捞一个」与反应按钮共用的唯一翻页实现)。
+
+        抽空 / 出错都是终结态:置灰全部按钮 + 补一个仍可用的「◀ 返回主界面」。
+        """
+        user_id = str(interaction.user.id)
+        try:
+            # 口径统一在 service:排除自己的 + 本轮已看过的 + 自己举报过的;
+            # 抽看 / 再捞一个不限次数,只记活跃度。
+            result = await svc.draw_bottle(
+                user_id=user_id, exclude_ids=self.seen_ids,
+            )
+        except Exception as e:
+            self._finish(user_id)
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="❌ 捞下一个瓶子失败",
+                    description=error_feedback(
+                        e, f"捞下一个瓶子失败 guild={self.guild_id}",
+                    ),
+                    color=discord.Color.red(),
+                ),
+                view=self,
+            )
+            return
+
         if result.bottle is None:
-            self._finish(str(interaction.user.id))
+            self._finish(user_id)
             await interaction.edit_original_response(
                 embed=discord.Embed(
                     title="🌊 海里已经没有瓶子了",
@@ -1675,12 +1800,13 @@ class DrawBottleView(ui.View):
         self._reported = False
         self.claim.disabled = False
         self.report.disabled = False
+        for button in self._reaction_buttons:
+            button.disabled = False
         await interaction.edit_original_response(
             embed=_draw_embed(result.bottle, result.drawable), view=self,
         )
 
-    @ui.button(label="🚩 举报", style=discord.ButtonStyle.danger)
-    async def report(self, interaction: discord.Interaction, _: ui.Button):
+    async def _on_report(self, interaction: discord.Interaction) -> None:
         if self._resolved or self._reported:
             await interaction.response.send_message("这个操作已经处理过了。", ephemeral=True)
             return
