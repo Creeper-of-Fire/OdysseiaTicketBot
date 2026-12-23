@@ -1491,5 +1491,296 @@ class TestDrawBottleViewReactions(_BottleGovernanceTestBase):
         )
 
 
+# ==================================================================
+# 七、给普通用户看的文案必须带名字
+# ==================================================================
+# Discord 网页端有时不把 <@id> 渲染成名字、只显示数字 ID,用户就对应不上人。
+# 所以普通用户界面(打捞卡片 / 我发的 / 我捞的)在 mention 后面用括号再写一遍名字。
+# 风纪与管理员面板、审计告警卡片刻意保持纯 mention,不在本组测试范围内。
+
+
+class _FakeGuild:
+    """只实现 resolve_display_names 用到的 get_member。"""
+
+    def __init__(self, members: dict):
+        self._members = members
+
+    def get_member(self, uid: int):
+        name = self._members.get(uid)
+        return SimpleNamespace(display_name=name) if name else None
+
+
+class _FakeClient:
+    """只实现 get_user / fetch_user;fetch_user 可以配置成抛错或慢。"""
+
+    def __init__(self, cached=None, fetched=None, fetch_error=None, fetch_delay=0.0):
+        self._cached = cached or {}
+        self._fetched = fetched or {}
+        self._fetch_error = fetch_error
+        self._fetch_delay = fetch_delay
+        self.fetch_calls: list = []
+
+    def get_user(self, uid: int):
+        name = self._cached.get(uid)
+        return SimpleNamespace(display_name=name) if name else None
+
+    async def fetch_user(self, uid: int):
+        self.fetch_calls.append(uid)
+        if self._fetch_delay:
+            await asyncio.sleep(self._fetch_delay)
+        if self._fetch_error is not None:
+            raise self._fetch_error
+        name = self._fetched.get(uid)
+        if name is None:
+            raise RuntimeError(f"未知用户 {uid}")
+        return SimpleNamespace(display_name=name)
+
+
+def _ctx(client=None, guild=None):
+    """resolve_display_names 只读 interaction 的 client / guild 两个属性。"""
+    return SimpleNamespace(client=client, guild=guild)
+
+
+class TestUserDisplay(unittest.IsolatedAsyncioTestCase):
+    """user_display 的解析顺序与渲染口径。"""
+
+    def test_label_without_name_is_bare_mention(self):
+        from utility.user_display import user_label
+
+        self.assertEqual(user_label("123"), "<@123>")
+        self.assertEqual(user_label("123", {}), "<@123>")
+        self.assertEqual(user_label("123", {"456": "别人"}), "<@123>")
+
+    def test_label_appends_name_in_parentheses(self):
+        from utility.user_display import user_label
+
+        self.assertEqual(user_label("123", {"123": "火之蔓族"}), "<@123>(火之蔓族)")
+
+    def test_label_escapes_markdown_in_nickname(self):
+        """昵称是用户自己填的,不能让它改掉卡片排版。"""
+        from utility.user_display import user_label
+
+        self.assertEqual(
+            user_label("123", {"123": "*粗体*_斜体_"}), r"<@123>(\*粗体\*\_斜体\_)"
+        )
+
+    async def test_guild_nickname_wins_over_cache_and_fetch(self):
+        from utility.user_display import resolve_display_names
+
+        client = _FakeClient(cached={1: "全局名"}, fetched={1: "fetch 来的名"})
+        guild = _FakeGuild({1: "服务器昵称"})
+        names = await resolve_display_names(_ctx(client, guild), ["1"])
+
+        self.assertEqual(names, {"1": "服务器昵称"})
+        self.assertEqual(client.fetch_calls, [])  # 走缓存就绝不发请求
+
+    async def test_client_cache_wins_over_fetch(self):
+        from utility.user_display import resolve_display_names
+
+        client = _FakeClient(cached={1: "全局名"}, fetched={1: "fetch 来的名"})
+        names = await resolve_display_names(_ctx(client, _FakeGuild({})), ["1"])
+
+        self.assertEqual(names, {"1": "全局名"})
+        self.assertEqual(client.fetch_calls, [])
+
+    async def test_fetch_only_when_nothing_cached(self):
+        from utility.user_display import resolve_display_names
+
+        client = _FakeClient(fetched={1: "许愿者", 2: "认领者"})
+        names = await resolve_display_names(_ctx(client, _FakeGuild({})), ["1", "2"])
+
+        self.assertEqual(names, {"1": "许愿者", "2": "认领者"})
+        self.assertEqual(sorted(client.fetch_calls), [1, 2])
+
+    async def test_fetch_failure_degrades_to_no_name(self):
+        """解析失败绝不能抛:调用方是渲染路径,抛了面板就打不开。"""
+        from utility.user_display import resolve_display_names
+
+        client = _FakeClient(fetch_error=RuntimeError("API 炸了"))
+        names = await resolve_display_names(_ctx(client, _FakeGuild({})), ["1"])
+
+        self.assertEqual(names, {})
+
+    async def test_fetch_timeout_degrades_to_no_name(self):
+        """详情页没 defer(3 秒响应限制),慢请求必须被截断而不是把交互拖死。"""
+        from unittest.mock import patch
+
+        from utility import user_display
+
+        client = _FakeClient(fetched={1: "许愿者"}, fetch_delay=1.0)
+        with patch.object(user_display, "_FETCH_TIMEOUT", 0.05):
+            names = await user_display.resolve_display_names(
+                _ctx(client, _FakeGuild({})), ["1"]
+            )
+
+        self.assertEqual(names, {})
+
+    async def test_skips_invalid_and_duplicate_ids(self):
+        from utility.user_display import resolve_display_names
+
+        client = _FakeClient(fetched={1: "许愿者"})
+        names = await resolve_display_names(
+            _ctx(client, _FakeGuild({})), ["1", "1", None, "", "不是数字"]
+        )
+
+        self.assertEqual(names, {"1": "许愿者"})
+        self.assertEqual(client.fetch_calls, [1])  # 去重后只发一次
+
+    async def test_missing_client_and_guild_return_empty(self):
+        """测试里的假交互 / DM 上下文没有 client 和 guild,必须安全返回空表。"""
+        from utility.user_display import resolve_display_names
+
+        self.assertEqual(await resolve_display_names(_ctx(), ["1"]), {})
+        self.assertEqual(
+            await resolve_display_names(_ctx(None, _FakeGuild({1: "昵称"})), ["1"]),
+            {"1": "昵称"},
+        )
+
+
+class TestUserFacingStatusShowsNames(unittest.IsolatedAsyncioTestCase):
+    """普通用户界面的三处渲染:我发的 / 我捞的 / 打捞卡片。"""
+
+    def _bottle(self, **overrides):
+        data = dict(author_id="100", title="标题", content="内容", claim_deadline_days=7)
+        data.update(overrides)
+        return Bottle(**data)
+
+    def test_released_status_shows_claimer_name(self):
+        """我发的:瓶子被捞走后,认领者必须带名字。"""
+        from bottle.panel import _released_status
+
+        bottle = self._bottle(claimer_id="200")
+        short, detail = _released_status(bottle, "claimed", {"200": "认领者"})
+
+        self.assertIn("<@200>(认领者)", detail)
+
+    def test_claimed_status_shows_author_name_while_holding(self):
+        """我捞的:认领中(未提交)也必须看得到许愿者是谁 —— 这条以前完全没有对方信息。"""
+        from bottle.panel import _claimed_status
+
+        bottle = self._bottle()
+        short, detail = _claimed_status(bottle, "claimed", "200", {"100": "许愿者"})
+
+        self.assertEqual(short, "🤝 我认领中")
+        self.assertIn("<@100>(许愿者)", detail)
+
+    def test_claimed_status_shows_author_name_when_pending_confirm(self):
+        from bottle.panel import _claimed_status
+
+        bottle = self._bottle(submitted_at=datetime.now(UTC))
+        short, detail = _claimed_status(bottle, "claimed", "200", {"100": "许愿者"})
+
+        self.assertEqual(short, "⏳ 待确认")
+        self.assertIn("<@100>(许愿者)", detail)
+
+    def test_claimed_status_shows_author_name_when_completed(self):
+        from bottle.panel import _claimed_status
+
+        bottle = self._bottle(claimer_id="200")
+        short, detail = _claimed_status(bottle, "completed", "200", {"100": "许愿者"})
+
+        self.assertEqual(short, "✅ 已完成")
+        self.assertIn("<@100>(许愿者)", detail)
+
+    def test_draw_embed_shows_author_name(self):
+        from bottle.panel import _draw_embed
+
+        embed = _draw_embed(self._bottle(), 3, {"100": "许愿者"})
+        field = next(f for f in embed.fields if f.name == "发布者")
+
+        self.assertEqual(field.value, "<@100>(许愿者)")
+
+    def test_without_names_everything_stays_bare_mention(self):
+        """解析不到名字时退回纯 mention,不能编造也不能炸。"""
+        from bottle.panel import _claimed_status, _draw_embed, _released_status
+
+        bottle = self._bottle(claimer_id="200")
+        self.assertIn("<@200>", _released_status(bottle, "claimed")[1])
+        self.assertIn("<@100>", _claimed_status(bottle, "claimed", "200")[1])
+        self.assertNotIn("(", _draw_embed(bottle, 3).fields[0].value)
+
+
+class _FakePanelInteraction:
+    """列表 / 详情视图渲染用的假交互:带 client / guild(名字解析要走它们)。"""
+
+    def __init__(self, client, guild, user_id: str = "100"):
+        self.client = client
+        self.guild = guild
+        self.user = SimpleNamespace(id=user_id)
+        self.message = SimpleNamespace(id=1)
+        self.edits: list = []
+        self.response = SimpleNamespace(
+            is_done=lambda: False, edit_message=self._edit_message,
+        )
+
+    async def _edit_message(self, **kwargs):
+        self.edits.append(kwargs)
+        return SimpleNamespace(id=1)
+
+
+class TestPanelViewsResolveNames(_BottleGovernanceTestBase):
+    """端到端:视图必须真的把解析出来的名字传进渲染函数(纯函数测试守不住这条链路)。"""
+
+    async def test_list_view_option_description_carries_peer_name(self):
+        """我发的列表:下拉框不解析 mention,对方名字只能写在说明行。"""
+        from bottle.panel import BottleListView
+
+        svc = self.make_service()
+        bottle = await self._release(svc, "100", "瓶子一")
+        await svc.claim(claimer_id="200", bottle_id=bottle.id)
+
+        view = BottleListView(
+            _FakeDrawCog(svc), GUILD_ID,
+            user_id="100", mode="released", scope="todo", page=0,
+        )
+        interaction = _FakePanelInteraction(
+            _FakeClient(cached={200: "认领者"}), _FakeGuild({})
+        )
+        await view.show(interaction)
+
+        select = next(c for c in view.children if isinstance(c, discord.ui.Select))
+        self.assertEqual(select.options[0].description, "认领者:认领者")
+
+    async def test_list_view_omits_description_when_name_unknown(self):
+        """解析不到名字就不给说明行 —— 只放数字 ID 等于没加。"""
+        from bottle.panel import BottleListView
+
+        svc = self.make_service()
+        bottle = await self._release(svc, "100", "瓶子一")
+        await svc.claim(claimer_id="200", bottle_id=bottle.id)
+
+        view = BottleListView(
+            _FakeDrawCog(svc), GUILD_ID,
+            user_id="100", mode="released", scope="todo", page=0,
+        )
+        interaction = _FakePanelInteraction(
+            _FakeClient(fetch_error=RuntimeError("API 炸了")), _FakeGuild({})
+        )
+        await view.show(interaction)
+
+        select = next(c for c in view.children if isinstance(c, discord.ui.Select))
+        self.assertIsNone(select.options[0].description)
+
+    async def test_detail_view_embed_carries_peer_name(self):
+        """我捞的详情:认领中也要看得到许愿者是谁。"""
+        from bottle.panel import BottleDetailView
+
+        svc = self.make_service()
+        bottle = await self._release(svc, "100", "瓶子一")
+        await svc.claim(claimer_id="200", bottle_id=bottle.id)
+
+        view = BottleDetailView(
+            _FakeDrawCog(svc), GUILD_ID,
+            user_id="200", mode="claimed", scope="todo", page=0, bottle_id=bottle.id,
+        )
+        interaction = _FakePanelInteraction(
+            _FakeClient(cached={100: "许愿者"}), _FakeGuild({}), user_id="200"
+        )
+        await view.show(interaction)
+
+        embed = interaction.edits[0]["embeds"][0]
+        self.assertIn("<@100>(许愿者)", embed.description)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

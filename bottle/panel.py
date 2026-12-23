@@ -41,6 +41,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
@@ -48,6 +49,7 @@ import discord
 from discord import ui
 
 from utility.paginated_view import PaginatedView
+from utility.user_display import resolve_display_names, user_label
 
 from .bottle_config import MAX_DAYS, BottleConfigError
 from .models import Bottle
@@ -294,6 +296,16 @@ async def _send_dm_with_notice(
     return ok
 
 
+def _peer_ids(mode: str, bottles: Iterable[Bottle]) -> list[str]:
+    """某个视角下真正会显示出来的「别人」——只解析这些,不给不需要的人发 API 请求。
+
+    released(我发的):对方是认领者;claimed(我捞的):对方是许愿者。
+    """
+    if mode == "released":
+        return [b.claimer_id for b in bottles if b.claimer_id]
+    return [b.author_id for b in bottles]
+
+
 def _ephemeral_kwargs(interaction: discord.Interaction) -> dict[str, bool]:
     """给 send_message / followup.send 用的 ephemeral 参数。
 
@@ -327,12 +339,14 @@ def _dm_text(action: str, bottle: Bottle, actor: discord.abc.User) -> str:
     return f"{head}\n\n到服务器里打开漂流瓶面板就能处理。\n\n—— 来自漂流瓶"
 
 
-def _released_status(bottle: Bottle, pool: str) -> tuple[str, str]:
+def _released_status(
+    bottle: Bottle, pool: str, names: Optional[Mapping[str, str]] = None
+) -> tuple[str, str]:
     """许愿者视角的 (短标签, 详情文案)。纯展示语义,权限判定一律走 can_*。"""
     if pool == "available":
         return "🌊 海里", "还没人捞"
     if pool == "claimed":
-        who = f"<@{bottle.claimer_id}>" if bottle.claimer_id else "某人"
+        who = user_label(bottle.claimer_id, names) if bottle.claimer_id else "某人"
         if bottle.submitted_at is not None:
             return "⏳ 待确认", f"{who} 说做完了 · {_rel_dt(bottle.submitted_at)}"
         return "🤝 认领中", f"被 {who} 认领 · {_rel_dt(bottle.claimed_at)}"
@@ -350,22 +364,33 @@ def _released_status(bottle: Bottle, pool: str) -> tuple[str, str]:
     return "🗑️ 已过期", "管理员已过期"
 
 
-def _claimed_status(bottle: Bottle, pool: str, user_id: str) -> tuple[str, str]:
+def _claimed_status(
+    bottle: Bottle,
+    pool: str,
+    user_id: str,
+    names: Optional[Mapping[str, str]] = None,
+) -> tuple[str, str]:
     """认领者视角的 (短标签, 详情文案)。纯展示语义,权限判定一律走 can_*。
 
     「曾认领」只在瓶子尘埃落定后出现(completed / dormant / expired 池),措辞刻意不猜
     「超时回海」还是「你放弃了」—— 契约里没有字段记录原因,猜就是编造真相。
+
+    「我认领中」也带许愿者:捞到手里的瓶子必须随时看得到是谁许的愿,否则只能靠
+    mention 渲染,网页端抽风时用户就对不上人了。
     """
+    who = user_label(bottle.author_id, names)
     if pool == "claimed":
         if bottle.submitted_at is not None:
-            return "⏳ 待确认", f"已提交,等 <@{bottle.author_id}> 确认"
-        return "🤝 我认领中", f"我认领中 · {_rel_dt(bottle.claimed_at)}"
+            return "⏳ 待确认", f"已提交,等 {who} 确认"
+        return "🤝 我认领中", f"许愿者 {who} · 我认领中 · {_rel_dt(bottle.claimed_at)}"
     if pool == "completed" and bottle.claimer_id == user_id:
-        return "✅ 已完成", f"<@{bottle.author_id}> 已确认"
+        return "✅ 已完成", f"{who} 已确认"
     return "🕓 曾认领", "已经不在你手上了"
 
 
-def _draw_embed(bottle: Bottle, drawable: int) -> discord.Embed:
+def _draw_embed(
+    bottle: Bottle, drawable: int, names: Optional[Mapping[str, str]] = None
+) -> discord.Embed:
     """打捞结果 embed(首次打捞与「再捞一个」共用)。
 
     drawable 是「你还能捞到几个」,即 service.draw_bottle() 的 DrawResult.drawable ——
@@ -378,7 +403,7 @@ def _draw_embed(bottle: Bottle, drawable: int) -> discord.Embed:
         description=bottle.content,
         color=discord.Color.blue(),
     )
-    embed.add_field(name="发布者", value=f"<@{bottle.author_id}>", inline=True)
+    embed.add_field(name="发布者", value=user_label(bottle.author_id, names), inline=True)
     embed.add_field(
         name="认领时限", value=f"{bottle.claim_deadline_days} 天", inline=True,
     )
@@ -678,9 +703,11 @@ class BottlePanelView(ui.View):
             return
 
         view = DrawBottleView(self.cog, guild_id, result.bottle.id)
+        names = await resolve_display_names(interaction, [result.bottle.author_id])
         # 存 message 引用:DrawBottleView.on_timeout 要靠它把按钮置灰
         view.message = await interaction.followup.send(
-            embed=_draw_embed(result.bottle, result.drawable), view=view, ephemeral=True,
+            embed=_draw_embed(result.bottle, result.drawable, names),
+            view=view, ephemeral=True,
         )
 
     @ui.button(
@@ -889,7 +916,10 @@ class BottleEntryView(ui.View):
 
         self.stop()
         view = DrawBottleView(self.cog, self.guild_id, result.bottle.id)
-        await _take_over(interaction, view, [_draw_embed(result.bottle, result.drawable)])
+        names = await resolve_display_names(interaction, [result.bottle.author_id])
+        await _take_over(
+            interaction, view, [_draw_embed(result.bottle, result.drawable, names)]
+        )
 
     @ui.button(label="📤 我发的", style=discord.ButtonStyle.secondary, custom_id="bottle:private_released")
     async def released_button(self, interaction: discord.Interaction, _: ui.Button):
@@ -956,6 +986,9 @@ class BottleListView(PaginatedView):
         self.scope = scope
         self.page = page
         self._done_count = 0
+        # 渲染要解析别人的名字,而 _rebuild_view 是基类约定好的无参签名(翻页也走它),
+        # 拿不到 interaction —— 所以在这里存一份最新的,interaction_check 每次点击都刷新。
+        self._interaction: Optional[discord.Interaction] = None
 
     # ----- 数据 -----
 
@@ -983,10 +1016,26 @@ class BottleListView(PaginatedView):
                 items.append((b, key))
         return items
 
-    def _status(self, bottle: Bottle, pool: str) -> tuple[str, str]:
+    def _status(
+        self, bottle: Bottle, pool: str, names: Optional[Mapping[str, str]] = None
+    ) -> tuple[str, str]:
         if self.mode == "released":
-            return _released_status(bottle, pool)
-        return _claimed_status(bottle, pool, self.user_id)
+            return _released_status(bottle, pool, names)
+        return _claimed_status(bottle, pool, self.user_id, names)
+
+    def _peer_text(
+        self, bottle: Bottle, names: Optional[Mapping[str, str]] = None
+    ) -> Optional[str]:
+        """下拉框说明行里的对方:下拉框不解析 <@id>,只能写纯名字。
+
+        解析不到名字就整行不给 —— 只放一串数字 ID 等于没加(用户抱怨的正是这个)。
+        """
+        peer_id = bottle.claimer_id if self.mode == "released" else bottle.author_id
+        name = (names or {}).get(peer_id) if peer_id else None
+        if not name:
+            return None
+        role = "认领者" if self.mode == "released" else "许愿者"
+        return f"{role}:{name}"
 
     def _title(self) -> str:
         if self.mode == "released":
@@ -1002,6 +1051,10 @@ class BottleListView(PaginatedView):
     async def _rebuild_view(self):
         self.clear_items()
         items: list[tuple[Bottle, str]] = self.get_page_items()  # type: ignore[assignment]
+        # 本页会显示出来的「别人」的名字一次性解析(翻页 / 跳页也走这里)
+        names = await resolve_display_names(
+            self._interaction, _peer_ids(self.mode, [b for b, _ in items])
+        )
 
         embed = discord.Embed(title=self._title(), color=discord.Color.blue())
         if not self.all_items:
@@ -1015,9 +1068,13 @@ class BottleListView(PaginatedView):
         if items:
             options = []
             for bottle, pool in items:
-                label = f"{bottle.title} · {self._status(bottle, pool)[0]}"
+                label = f"{bottle.title} · {self._status(bottle, pool, names)[0]}"
                 # discord SelectOption.label 上限 100 字符
-                options.append(discord.SelectOption(label=label[:100], value=bottle.id))
+                option = discord.SelectOption(label=label[:100], value=bottle.id)
+                peer = self._peer_text(bottle, names)
+                if peer:
+                    option.description = peer[:100]
+                options.append(option)
             self.add_item(ui.Select(
                 placeholder="选一个心愿",
                 options=options,
@@ -1044,6 +1101,7 @@ class BottleListView(PaginatedView):
 
     async def show(self, interaction: discord.Interaction) -> None:
         """接管当前消息(调用方必须已经 stop() 掉旧视图)。"""
+        self._interaction = interaction
         await self._update_data()
         await self._rebuild_view()
         await _take_over(interaction, self, self.embeds_to_send)
@@ -1051,6 +1109,7 @@ class BottleListView(PaginatedView):
     # ----- 交互路由 -----
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        self._interaction = interaction  # 翻页 / 跳页会走基类 update_view → _rebuild_view
         custom_id = (interaction.data or {}).get("custom_id") or ""
         try:
             ban_text = await _ban_guard(
@@ -1166,13 +1225,15 @@ class BottleDetailView(ui.View):
                 return b, pool_name
         return None
 
-    def _build_embed(self, bottle: Bottle, pool: str) -> discord.Embed:
+    def _build_embed(
+        self, bottle: Bottle, pool: str, names: Optional[Mapping[str, str]] = None
+    ) -> discord.Embed:
         if self.mode == "released":
             head = f"📮「{bottle.title}」"
-            short, detail = _released_status(bottle, pool)
+            short, detail = _released_status(bottle, pool, names)
         else:
             head = f"🎣「{bottle.title}」"
-            short, detail = _claimed_status(bottle, pool, self.user_id)
+            short, detail = _claimed_status(bottle, pool, self.user_id, names)
         embed = discord.Embed(
             title=head,
             description=f"{short} · {detail}\n\n> {bottle.content}",
@@ -1234,7 +1295,8 @@ class BottleDetailView(ui.View):
             return
         self._bottle, self._pool = found
         self.clear_items()
-        embed = self._build_embed(*found)
+        names = await resolve_display_names(interaction, _peer_ids(self.mode, [found[0]]))
+        embed = self._build_embed(*found, names)
         self._add_buttons(*found)
         await _take_over(interaction, self, [embed])
 
@@ -1802,8 +1864,9 @@ class DrawBottleView(ui.View):
         self.report.disabled = False
         for button in self._reaction_buttons:
             button.disabled = False
+        names = await resolve_display_names(interaction, [result.bottle.author_id])
         await interaction.edit_original_response(
-            embed=_draw_embed(result.bottle, result.drawable), view=self,
+            embed=_draw_embed(result.bottle, result.drawable, names), view=self,
         )
 
     async def _on_report(self, interaction: discord.Interaction) -> None:
