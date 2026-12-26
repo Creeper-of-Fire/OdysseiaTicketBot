@@ -13,7 +13,7 @@ import discord
 from pydantic import ValidationError
 
 from complaint.ComplaintCog import ComplaintCog
-from complaint.config.models import ComplaintConfig
+from complaint.config.models import ComplaintConfig, RoleGroupConfig
 from complaint.services.channel_meta import ComplaintChannelManager, ComplaintChannelMeta, ScheduledClose
 from complaint.ui.ticket_actions import CancelScheduleView, ResolutionModal, ScheduleModal
 from complaint.ui.views import ArchiveConfirmView, DeleteChannelView, ManagePanelView, TransferTypeSelectView
@@ -48,6 +48,7 @@ class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
         self.guild.fetch_channel = AsyncMock(side_effect={2: self.channel, 3: self.archive}.__getitem__)
         self.message = SimpleNamespace(
             id=10, author=SimpleNamespace(id=7, name="user", bot=False), content="test transcript",
+            guild=self.guild, channel=self.channel, webhook_id=None,
             created_at=datetime.now(timezone.utc), type=discord.MessageType.default,
             embeds=[], attachments=[], stickers=[], poll=None,
         )
@@ -63,11 +64,18 @@ class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
         self.panel = ManagePanelView(self.cog)
 
     async def history(self, **kwargs):
-        yield self.message
+        if "after" not in kwargs or self.message.id > kwargs["after"].id:
+            yield self.message
+
+    def reply(self, message_id=101, author_id=7, **changes):
+        data = vars(self.message).copy()
+        data.update(id=message_id, author=SimpleNamespace(id=author_id, bot=False, name="sender"))
+        data.update(changes)
+        return SimpleNamespace(**data)
 
     def interaction(self, uid=8):
         return SimpleNamespace(
-            guild=self.guild, guild_id=1, channel=self.channel, channel_id=2,
+            id=100, guild=self.guild, guild_id=1, channel=self.channel, channel_id=2,
             user=SimpleNamespace(id=uid, mention=f"<@{uid}>"), client=self.bot, response=AsyncMock(),
             edit_original_response=AsyncMock(), followup=AsyncMock(),
         )
@@ -114,6 +122,9 @@ class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ids), 12)
         self.assertIn("complaint:manage_close", ids)
         self.assertEqual(self.cfg.global_.scheduled_close_min_minutes, 30)
+        self.assertTrue(self.cfg.global_.scheduled_close_cancel_on_reply)
+        with self.assertRaises(ValidationError):
+            ComplaintConfig.model_validate({"global": {"scheduled_close_cancel_on_reply": "false"}})
         self.assertIsNone(self.meta.scheduled_close)
         for value in (0, -1, True, 1.5):
             with self.assertRaises(ValidationError):
@@ -174,6 +185,158 @@ class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
         await ArchiveConfirmView(self.cog)._btn_archive(event)
         self.assertTrue(event.response.send_message.await_args.kwargs["ephemeral"])
         self.archive.send.assert_not_awaited()
+
+    async def test_reply_cancels_once_and_only_pings_handlers(self):
+        self.cfg.types[0].target_role_groups = ["team"]
+        self.cfg.role_groups["team"] = RoleGroupConfig(label="处理组", role_ids=[1, 12, 12, 13, 14])
+        self.guild.get_role = {
+            1: SimpleNamespace(id=1, mention="@everyone", mentionable=True),
+            12: SimpleNamespace(id=12, mention="<@&12>", mentionable=True),
+            13: SimpleNamespace(id=13, mention="<@&13>", mentionable=False),
+        }.get
+        self.channel.permissions_for.return_value = discord.Permissions.none()
+        await self.schedule()
+        self.assertIn("自动取消", self.channel.send.await_args.args[0])
+        self.channel.send.reset_mock()
+        await asyncio.gather(
+            self.cog.on_message(self.reply(type=discord.MessageType.reply)),
+            self.cog.on_message(self.reply(102)),
+        )
+        self.assertIsNone(self.meta.scheduled_close)
+        self.assertIsNone(ComplaintChannelManager().get_channel_meta(1, 2).scheduled_close)
+        self.channel.send.assert_awaited_once()
+        notice = self.channel.send.await_args
+        self.assertIn("已自动取消", notice.args[0])
+        self.assertIn("<@&12>", notice.args[0])
+        self.assertNotIn(self.message.content, notice.args[0])
+        self.assertEqual(notice.kwargs["allowed_mentions"].to_dict(), {"parse": [], "roles": [12]})
+        self.channel.delete.assert_not_awaited()
+
+    async def test_attachment_reply_falls_back_to_operator_in_english(self):
+        self.meta.locale = "en"
+        self.meta.scheduled_close = ScheduledClose.model_validate({"due_at": 10000, "operator_id": 8})
+        listener = dict(self.cog.get_listeners())["on_message"]
+        await listener(self.reply(content="", attachments=[object()]))
+        self.assertIsNone(self.meta.scheduled_close)
+        notice = self.channel.send.await_args
+        self.assertIn("<@8>", notice.args[0])
+        self.assertIn("cancelled", notice.args[0])
+        self.assertEqual(notice.kwargs["allowed_mentions"].to_dict(), {"parse": [], "users": [8]})
+
+    async def test_only_new_messages_from_this_complainant_in_this_ticket(self):
+        await self.schedule()
+        plan = self.meta.scheduled_close
+        self.assertEqual(plan.created_id, 100)
+        self.channel.send.reset_mock()
+        for message in (
+            self.reply(99), self.reply(100), self.reply(author_id=8), self.reply(author_id=42),
+            self.reply(author=SimpleNamespace(id=7, bot=True)), self.reply(webhook_id=56),
+            self.reply(type=discord.MessageType.pins_add), self.reply(guild=None),
+            self.reply(channel=Mock(spec=discord.Thread, id=2)),
+            self.reply(channel=Mock(spec=discord.TextChannel, id=99)), self.reply(guild=SimpleNamespace(id=9)),
+        ):
+            await self.cog.on_message(message)
+        self.assertIs(self.meta.scheduled_close, plan)
+        self.channel.send.assert_not_awaited()
+
+    async def test_reply_during_setup_waits_and_stale_reply_ignores_replacement(self):
+        async with self.manager.ticket_lock(2):
+            pending = asyncio.create_task(self.cog.on_message(self.reply()))
+            await asyncio.sleep(0)
+            await self.manager.set_schedule(
+                self.meta, ScheduledClose(due_at=500, operator_id=8, created_id=100),
+            )
+        await pending
+        self.assertIsNone(self.meta.scheduled_close)
+        async with self.manager.ticket_lock(2):
+            stale = asyncio.create_task(self.cog.on_message(self.reply()))
+            await asyncio.sleep(0)
+            replacement = ScheduledClose(due_at=501, operator_id=8, created_id=105)
+            await self.manager.set_schedule(self.meta, replacement)
+        await stale
+        self.assertIs(self.meta.scheduled_close, replacement)
+        self.channel.send.assert_awaited_once()
+
+    async def test_reply_and_scheduler_race_notify_once(self):
+        await self.schedule()
+        self.meta.scheduled_close.due_at = 1
+        self.message = self.reply()
+        self.channel.send.reset_mock()
+        await asyncio.gather(self.cog.check_scheduled_closes(), self.cog.on_message(self.message))
+        self.channel.send.assert_awaited_once()
+        self.assertIn("已自动取消", self.channel.send.await_args.args[0])
+        self.archive.send.assert_not_awaited()
+        self.channel.delete.assert_not_awaited()
+
+    async def test_missed_reply_before_later_admin_post_survives_restart(self):
+        await self.schedule()
+        self.meta.scheduled_close.due_at = 1
+        await self.manager.force_save()
+        self.cog.channel_manager = ComplaintChannelManager()
+        self.channel.send.reset_mock()
+
+        async def history(**kwargs):
+            if "after" in kwargs:
+                self.assertEqual(kwargs["after"].id, 100)
+                self.assertEqual(kwargs["before"].id, 102)
+                yield self.reply(101)
+            else:
+                yield self.reply(102, author_id=8)
+
+        self.channel.history.side_effect = history
+        await self.cog.check_scheduled_closes()
+        self.assertIsNone(ComplaintChannelManager().get_channel_meta(1, 2).scheduled_close)
+        self.assertIn("已自动取消", self.channel.send.await_args.args[0])
+        self.archive.send.assert_not_awaited()
+        self.channel.delete.assert_not_awaited()
+
+    async def test_disabled_keeps_original_auto_close(self):
+        self.cfg.global_.scheduled_close_cancel_on_reply = False
+        await self.schedule()
+        self.assertNotIn("自动取消", self.channel.send.await_args.args[0])
+        self.message.id = 101
+        await self.cog.on_message(self.message)
+        self.meta.scheduled_close.due_at = 1
+        await self.cog.check_scheduled_closes()
+        self.archive.send.assert_awaited_once()
+        self.channel.delete.assert_awaited_once()
+
+    async def test_no_reply_since_scheduling_allows_close(self):
+        await self.schedule()
+        self.meta.scheduled_close.due_at = 1
+        self.message.id = 99  # 投诉人的旧消息
+        admin_post = self.reply(102, author_id=8)
+
+        async def history(**kwargs):
+            if "after" in kwargs:
+                yield self.reply(101, author_id=8)
+            elif kwargs.get("limit") == 1:
+                yield admin_post
+            else:
+                yield self.message
+                yield admin_post
+
+        self.channel.history.side_effect = history
+        await self.cog.check_scheduled_closes()
+        self.archive.send.assert_awaited_once()
+        self.channel.delete.assert_awaited_once()
+
+    async def test_reply_save_failure_does_not_claim_cancellation(self):
+        await self.schedule()
+        plan = self.meta.scheduled_close
+        with patch("utility.base_data_manager.os.replace", side_effect=OSError("disk full")), \
+                self.assertLogs(level="ERROR"):
+            await self.cog.on_message(self.reply())
+        self.assertIs(self.meta.scheduled_close, plan)
+        self.assertIn("保存失败", self.channel.send.await_args.args[0])
+
+    async def test_failed_notification_cannot_restore_schedule(self):
+        await self.schedule()
+        self.channel.send.side_effect = OSError("offline")
+        with self.assertLogs(level="ERROR"):
+            await self.cog.on_message(self.reply())
+        self.assertIsNone(ComplaintChannelManager().get_channel_meta(1, 2).scheduled_close)
+        self.channel.delete.assert_not_awaited()
 
     async def test_manual_archive_still_waits_for_delete_confirmation(self):
         event = self.interaction()
@@ -282,15 +445,27 @@ class TicketActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("file", self.channel.send.await_args.kwargs)
 
     async def test_message_during_upload_keeps_channel(self):
+        self.cfg.global_.scheduled_close_cancel_on_reply = False
         await self.due()
         async def upload(**kwargs):
-            self.message = SimpleNamespace(id=20)
+            self.message = self.reply(20)
             return self.archive.send.return_value
         self.archive.send.side_effect = upload
         with self.assertLogs(level="ERROR"):
             await self.cog.check_scheduled_closes()
         self.archive.send.assert_awaited_once()
         self.channel.delete.assert_not_awaited()
+
+    async def test_reply_during_upload_notifies_and_keeps_channel(self):
+        await self.due()
+        async def upload(**kwargs):
+            self.message = self.reply(20)
+            return self.archive.send.return_value
+        self.archive.send.side_effect = upload
+        await self.cog.check_scheduled_closes()
+        self.archive.send.assert_awaited_once()
+        self.channel.delete.assert_not_awaited()
+        self.assertIn("已自动取消", self.channel.send.await_args.args[0])
 
     async def test_preview_is_private_bound_and_sends_once(self):
         self.assertIsNone(await self.preview("  "))

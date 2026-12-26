@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
-from discord.ext import tasks
+from discord.ext import commands, tasks
 
 import config
 from shared.config.toml_command import (
@@ -26,7 +26,7 @@ from utility.permison import is_admin, is_admin_user
 from .config.models import ComplaintConfig, ComplaintTypeConfig
 from .services.archive_guard import ArchivePermissionError
 from .services.archive_service import ComplaintArchiveService
-from .services.channel_meta import ComplaintChannelManager, ScheduledClose
+from .services.channel_meta import ComplaintChannelManager, ComplaintChannelMeta, ScheduledClose
 from .services.channel_service import create_complaint_channel, render_notify_message, ticket_display
 from .services.counter_service import TicketCounterService
 from .ui.embeds import (
@@ -45,6 +45,30 @@ if TYPE_CHECKING:
     from main import TicketBot
 
 logger = logging.getLogger(__name__)
+
+
+def _is_complainant_reply(message: discord.Message, complainant_id: int) -> bool:
+    # 不依赖正文，纯附件、贴纸和转发也算发言。置顶等系统事件不算。
+    return (
+        message.author.id == complainant_id
+        and not message.author.bot
+        and message.webhook_id is None
+        and message.type in (discord.MessageType.default, discord.MessageType.reply)
+    )
+
+
+async def _has_reply_since(
+    channel: discord.TextChannel, complainant_id: int, after_id: int | None, latest: discord.Message,
+) -> bool:
+    if after_id is None or latest.id <= after_id:
+        return False
+    if _is_complainant_reply(latest, complainant_id):
+        return True
+    # 断线期间投诉人发言后可能还有其他人跟帖，不能只检查最后一条。
+    async for message in channel.history(limit=None, after=discord.Object(id=after_id), before=latest):
+        if _is_complainant_reply(message, complainant_id):
+            return True
+    return False
 
 
 class ComplaintCog(FeatureCog):
@@ -91,6 +115,60 @@ class ComplaintCog(FeatureCog):
             except asyncio.CancelledError:
                 pass
 
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if not message.guild or not isinstance(message.channel, discord.TextChannel):
+            return
+        guild_id, channel_id = message.guild.id, message.channel.id
+        manager = self.channel_manager
+        meta = manager.get_channel_meta(guild_id, channel_id)
+        if not meta or not _is_complainant_reply(message, meta.complainant_id):
+            return
+
+        # 可能正处于设置定时的写盘或公告阶段。等锁后重新检查，不能吞掉这条回复。
+        async with manager.ticket_lock(channel_id):
+            if manager.get_channel_meta(guild_id, channel_id) is not meta:
+                return
+            plan = meta.scheduled_close
+            if not plan or (plan.created_id is not None and message.id <= plan.created_id):
+                return
+            if not self.get_config(guild_id).global_.scheduled_close_cancel_on_reply:
+                return
+            try:
+                await manager.set_schedule(meta, None)
+            except Exception:
+                self.logger.exception("回复取消定时关闭写入失败 (guild=%s channel=%s)", guild_id, channel_id)
+                await message.channel.send(t(meta.locale, "schedule.save_failed"))
+                return
+            await self._notify_reply_cancelled(message.channel, meta, plan)
+
+    async def _notify_reply_cancelled(
+        self, channel: discord.TextChannel, meta: ComplaintChannelMeta, plan: ScheduledClose,
+    ) -> None:
+        """仅在工单内通知处理组，不转发投诉内容。此时计划已从磁盘移除。"""
+        guild = channel.guild
+        try:
+            cfg = self.get_config(guild.id)
+            role_ids = cfg.get_type_target_role_ids(cfg.get_complaint_type(meta.type_id))
+            can_ping = guild.me is not None and channel.permissions_for(guild.me).mention_everyone
+            roles = []
+            for role_id in role_ids:
+                role = guild.get_role(role_id)
+                if role and role.id != guild.id and (role.mentionable or can_ping):
+                    roles.append(role)
+            allowed = discord.AllowedMentions.none()
+            if roles:
+                allowed.roles = roles
+                target = " ".join(role.mention for role in roles)
+            else:
+                allowed.users = [discord.Object(id=plan.operator_id)]
+                target = f"<@{plan.operator_id}>"
+            await channel.send(
+                f"{target} {t(meta.locale, 'schedule.reply_cancelled')}", allowed_mentions=allowed,
+            )
+        except Exception:
+            self.logger.exception("已取消定时关闭，但通知失败 (guild=%s channel=%s)", guild.id, channel.id)
+
     @tasks.loop(seconds=15)
     async def check_scheduled_closes(self):
         if not self.bot.is_ready():
@@ -130,18 +208,29 @@ class ComplaintCog(FeatureCog):
                 channel = await guild.fetch_channel(channel_id)
                 if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild_id:
                     raise RuntimeError("工单频道不匹配")
-                operator = await guild.fetch_member(plan.operator_id)
-                if not is_admin_user(operator):
-                    raise RuntimeError("设置定时的管理员已无权限")
                 latest = await anext(channel.history(limit=1), None)
                 if not latest:
                     raise RuntimeError("无法读取工单历史")
+                cancel_on_reply = self.get_config(guild_id).global_.scheduled_close_cancel_on_reply
+                if cancel_on_reply and await _has_reply_since(
+                    channel, meta.complainant_id, plan.created_id, latest,
+                ):
+                    await self._notify_reply_cancelled(channel, meta, plan)
+                    return
+                operator = await guild.fetch_member(plan.operator_id)
+                if not is_admin_user(operator):
+                    raise RuntimeError("设置定时的管理员已无权限")
                 await self._get_archive_service(guild_id).archive_ticket(
                     channel, meta, operator, meta.locale, scheduled=True,
                 )
                 # 生成带附件的归档可能耗时较长，防止这期间的跟进消息丢失。
                 current = await anext(channel.history(limit=1), None)
                 if not current or current.id != latest.id:
+                    if cancel_on_reply and current and await _has_reply_since(
+                        channel, meta.complainant_id, latest.id, current,
+                    ):
+                        await self._notify_reply_cancelled(channel, meta, plan)
+                        return
                     raise RuntimeError("归档期间工单消息发生变化")
                 await self.delete_ticket(channel, reason=f"投诉工单定时关闭（管理员 {operator.id}）")
             except Exception:

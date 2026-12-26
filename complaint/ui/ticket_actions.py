@@ -94,6 +94,7 @@ class ScheduleModal(ui.Modal):
             return
         plan = ScheduledClose(
             due_at=math.ceil(time.time()) + int(value) * 60, operator_id=interaction.user.id,
+            created_id=interaction.id,
         )
         await _save_schedule(self.cog, interaction, meta, plan, self.locale)
 
@@ -135,6 +136,8 @@ async def _save_schedule(
             await interaction.edit_original_response(content=t(locale, "schedule.save_failed"))
             return
         notice = t(locale, "schedule.created", due=plan.due_at) if plan else t(locale, "schedule.cancelled")
+        if plan and cog.get_config(interaction.guild.id).global_.scheduled_close_cancel_on_reply:
+            notice += "\n" + t(locale, "schedule.reply_hint")
         try:
             await interaction.channel.send(notice)
         except (discord.HTTPException, aiohttp.ClientError, OSError):
