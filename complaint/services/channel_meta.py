@@ -11,6 +11,8 @@ from utility.base_data_manager import AsyncGuildDataManager
 class ScheduledClose(BaseModel):
     due_at: int = Field(gt=0)  # UTC Unix 秒
     operator_id: int = Field(gt=0)
+    # 提交定时弹窗时的 Discord 交互 ID。旧计划没有可靠起点，只监听新发言。
+    created_id: int | None = Field(default=None, gt=0)
 
 
 class ComplaintChannelMeta(BaseModel):

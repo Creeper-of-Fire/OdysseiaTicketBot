@@ -265,6 +265,14 @@ _TEXTS: dict[str, dict[Locale, str]] = {
     },
     "schedule.cancel": {"zh": "取消定时关闭", "en": "Cancel scheduled close"},
     "schedule.cancelled": {"zh": "已取消定时关闭，频道将保留。", "en": "Scheduled close cancelled. The ticket stays open."},
+    "schedule.reply_hint": {
+        "zh": "如需补充，投诉人可直接在本频道发消息。系统会自动取消定时关闭并提醒处理人员。",
+        "en": "If the complainant posts a new message here, the scheduled close will be cancelled and the team notified.",
+    },
+    "schedule.reply_cancelled": {
+        "zh": "投诉人有新回复，已自动取消定时关闭。请继续跟进本工单。",
+        "en": "The complainant replied, so the scheduled close was cancelled. Please follow up on this ticket.",
+    },
     "schedule.stale": {"zh": "原定时已失效，请重新查看。", "en": "This schedule is no longer current. Check again."},
     "schedule.busy": {"zh": "工单操作正在执行，请稍后再试。", "en": "A ticket action is in progress. Try again later."},
     "schedule.cancel_first": {
